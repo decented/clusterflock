@@ -34,14 +34,14 @@ blockseed = { git = "https://github.com/forgesworn/blockseed", rev = "e0432bbbb3
 # the Android installer, and the Java it calls (tools/build-apk.sh compiles that in).
 nostr-release-kit = { git = "https://github.com/forgesworn/nostr-release-kit", rev = "1c16b3e49433e635263b73e0efd600e8fbe647b3" }
 # Identity (the device key) and the default relay list, for the My Signet account.
-decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1" }
+decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
 # The shared relay pool (health, address normalising) and the one-shot relay
 # reader in src/nostr_fetch.rs (the update check and More games). Versions and
 # features equal decented-net's, so the shared target dir reuses its artifacts.
-decented-relays = { package = "fray-relays", git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1" }
+decented-relays = { package = "fray-relays", git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
 # The saved-Keeps list (keeps.json), the invite link text and the rule for believing a pass: a
 # Keep is a home game server a player joins by invite link. Same revision as the crates above.
-fray-keep = { git = "https://github.com/forgesworn/fray", rev = "23f40295a596f5d9e125b93c109ec69947afaea1" }
+fray-keep = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
 nostr = { version = "=0.44.8", features = ["nip44"] }
 glam = "0.29"
 # Native backends only (Vulkan everywhere it exists, GLES as the fallback).
