@@ -1,0 +1,20 @@
+# Zapstore listing, read by `zsp publish`. zsp uploads the release-signed APK to the
+# Blossom server in BLOSSOM_URL (https://files.decented.org) and signs as the
+# "decented releases" identity. The in-app "More games" catalogue and updater use this
+# game's own release channel (tools/release/release.json), not Zapstore.
+repository: https://github.com/decented/clusterflock
+release_source: /home/decented/.cache/flock-android/out/gameflock.apk
+
+name: Cluster Flock
+summary: A three-lane ostrich farm run, with ghost saboteurs
+description: |
+  Floppy, jockey-less ostriches charge through a farm in a three-lane endless
+  runner. Solo is a classic runner. In multiplayer (2-6 players: online room
+  code, local network or Bluetooth) everyone shares one course, and eliminated
+  birds come back as ghosts dropping hay, beams, mud and coin lures ahead of the
+  survivors.
+license: MIT
+website: https://github.com/decented/clusterflock
+tags: [game, runner, multiplayer, bluetooth, nostr]
+
+icon: ./app/android/res/mipmap-xxxhdpi/ic_launcher.png
