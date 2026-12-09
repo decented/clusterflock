@@ -18,3 +18,4 @@ website: https://github.com/decented/clusterflock
 tags: [game, runner, multiplayer, bluetooth, nostr]
 
 icon: ./app/android/res/mipmap-xxxhdpi/ic_launcher.png
+metadata_sources: [github]
