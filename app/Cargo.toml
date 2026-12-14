@@ -23,7 +23,9 @@ path = "src/main.rs"
 # Every fray crate below must use the same git URL and rev as the other games and Ingle (23f4029),
 # or cargo builds two copies and the types don't match. fray-relays appears twice in the lock
 # (signet-play still pins an older revision); that duplicate is known and harmless.
-decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "7594a05450e3224aa8fc464a6fd69f36a642d52f" }
+# signet-play is held just before its 0.9.0 (62ad309), from which only friends can send invites:
+# give the played-with list an "Add friend" control (PlayedWithBook::befriend) before moving past this.
+decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "76e3ce3e299e13248166544cd35a111c64a1313a" }
 flock-core = { path = "../crates/flock-core" }
 flock-session = { path = "../crates/flock-session" }
 flock-render = { path = "../crates/flock-render" }
