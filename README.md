@@ -1,8 +1,7 @@
 # Cluster Flock
 
-A three-lane endless runner for Android (native Rust, no game engine, also
-runnable on desktop Linux): floppy, jockey-less Nostriches charge through a
-farm. Solo is a classic runner; multiplayer (2-6, phone-hosted over Fray:
+A three-lane endless runner for Android and desktop Linux (native Rust, no
+game engine): floppy, jockey-less Nostriches charge through a farm. Solo is a classic runner; multiplayer (2-6, phone-hosted over Fray:
 online room code, Nearby LAN, Bluetooth) puts everyone on one course with
 real body contact, and eliminated birds become ghost architects who drop hay,
 beams, mud and coin lures ahead of the survivors. Forked from the Stampede
@@ -50,6 +49,15 @@ cargo test --workspace
 Keys: Esc = Back. Mouse: left button = a finger, right button = a second finger.
 Multiplayer asks for a My Signet sign-in first; solo play, screenshots and tests don't need one.
 
+Phone controller (opt-in): started with `JOYSTICK_PIPE=1`, the desktop game
+reads six-byte samples from stdin, which a companion launcher supplies: four
+signed axes (-127 to 127), a button mask and a connection flag (1 =
+connected). Button bits: 1 = jump, 2 = up, 4 = down, 8 = left, 16 = right.
+Presses take the same path as the keyboard, diagonal window included; the
+axes are read but not used yet. The input returns to neutral on disconnect,
+at end of input and after 350 ms without a sample. The reader never starts on
+Android or without the variable (`app/src/joystick.rs`).
+
 Headless screenshot of any registered screen (no window; needs Vulkan or GL):
 
 ```sh
@@ -58,8 +66,9 @@ cargo run -p gameflock -- --shot home --out docs/notes/shot-home.png --size 1080
 
 ## Desktop packages
 
-Linux x86_64, as a Debian package and an AppImage. Needs `dpkg-dev` for the
-`.deb` and [appimagetool](https://github.com/AppImage/appimagetool) (on `PATH`,
+Linux x86_64, as a Debian package and an AppImage; each release has both on
+its [GitHub page](https://github.com/decented/clusterflock/releases). Building
+them needs `dpkg-dev` for the `.deb` and [appimagetool](https://github.com/AppImage/appimagetool) (on `PATH`,
 or set `APPIMAGETOOL`) for the AppImage.
 
 ```sh
@@ -111,15 +120,25 @@ signing certificate has SHA-256
 in-app updater trusts only that pubkey and checks the APK's size, SHA-256,
 package and certificate before Android's own install prompt.
 
+Each release is also on
+[GitHub](https://github.com/decented/clusterflock/releases) with the APK and
+the two desktop packages, their SHA-256 in the notes, and the APK is listed on
+Zapstore (`zapstore.yaml`, read by `zsp publish`). The desktop packages are
+not signed and are not on the Nostr channel or Zapstore: update them by
+installing the next release's.
+
 ## Layout
 
 - `app/` the `gameflock` crate (lib + desktop bin + Android cdylib).
+- `crates/flock-core` the gameplay simulation (pure, deterministic, no I/O),
+  `crates/flock-session` the match protocol (host authority, lobby,
+  transports).
 - `crates/flock-render` the wgpu 3D renderer, `crates/flock-audio` the
   synthesised sound bank (both inherited from the fork).
 - `tools/build-apk.sh` the APK pipeline; `tools/build-desktop.sh` the Linux
   `.deb` and AppImage (desktop entry in `app/linux/`); `tools/release/` the release
   config (`release.json`) and the wrapper (`publish.sh`) that runs
-  nostr-release-kit's publisher.
+  nostr-release-kit's publisher; `zapstore.yaml` the Zapstore listing.
 
 ## Assets
 
@@ -128,3 +147,7 @@ See `app/NOTICE` for third-party notices and the origin of the bundled art.
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
+
+## Developer reference
+
+[Starting points for developers and coding assistants](llms.txt) · Study a Rust three-lane runner with solo play and phone-hosted Fray multiplayer, for Android and desktop Linux.
