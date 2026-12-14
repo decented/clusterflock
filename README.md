@@ -56,6 +56,29 @@ Headless screenshot of any registered screen (no window; needs Vulkan or GL):
 cargo run -p gameflock -- --shot home --out docs/notes/shot-home.png --size 1080x2400 --ppp 2.625
 ```
 
+## Desktop packages
+
+Linux x86_64, as a Debian package and an AppImage. Needs `dpkg-dev` for the
+`.deb` and [appimagetool](https://github.com/AppImage/appimagetool) (on `PATH`,
+or set `APPIMAGETOOL`) for the AppImage.
+
+```sh
+tools/build-desktop.sh                 # both
+FORMATS=deb tools/build-desktop.sh     # just one: deb or appimage
+```
+
+Output: `~/.cache/flock-desktop/out/gameflock_<version>_amd64.deb` and
+`gameflock_<version>_x86_64.AppImage`. Both hold the same stripped binary, the
+desktop entry (`app/linux`) and the launcher icons; no library is bundled, and
+neither is signed. The binary links only glibc and ALSA, and the script prints
+the glibc it needs (2.35 when built on Ubuntu 24.04, so Ubuntu 22.04 and
+Debian 12 onwards). Game data stays in `~/.local/share/gameflock`.
+
+```sh
+sudo apt install ~/.cache/flock-desktop/out/gameflock_<version>_amd64.deb
+chmod +x gameflock_<version>_x86_64.AppImage && ./gameflock_<version>_x86_64.AppImage
+```
+
 ## Android APK
 
 No Gradle. Needs the Android SDK/NDK, `cargo-ndk` and a JDK.
@@ -93,7 +116,8 @@ package and certificate before Android's own install prompt.
 - `app/` the `gameflock` crate (lib + desktop bin + Android cdylib).
 - `crates/flock-render` the wgpu 3D renderer, `crates/flock-audio` the
   synthesised sound bank (both inherited from the fork).
-- `tools/build-apk.sh` the APK pipeline; `tools/release/` the release
+- `tools/build-apk.sh` the APK pipeline; `tools/build-desktop.sh` the Linux
+  `.deb` and AppImage (desktop entry in `app/linux/`); `tools/release/` the release
   config (`release.json`) and the wrapper (`publish.sh`) that runs
   nostr-release-kit's publisher.
 

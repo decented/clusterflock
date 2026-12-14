@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Cluster Flock
+Comment=A three-lane ostrich farm run, with ghost saboteurs
+Exec=gameflock
+Icon=org.decented.gameflock
+Terminal=false
+Categories=Game;ArcadeGame;
+Keywords=runner;ostrich;multiplayer;nostr;
+StartupWMClass=org.decented.gameflock

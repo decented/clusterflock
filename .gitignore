@@ -1,5 +1,7 @@
 target/
 *.apk
+*.deb
+*.AppImage
 docs/local
 .env
 .env.*
