@@ -1,0 +1,35 @@
+# clusterflock
+
+> Study a Rust three-lane runner with solo play and phone-hosted Fray multiplayer, for Android and desktop Linux.
+
+Cluster Flock is native Rust with no game engine: a Cargo workspace of a pure simulation crate, a match-protocol crate, a wgpu renderer, a synthesised audio crate and the `gameflock` app (a desktop binary and an Android library from the same code). Releases carry a signed Android APK, a `.deb` and an AppImage.
+
+## First check
+
+Run `cargo test --workspace`, then `cargo run -p gameflock -- --screen home`. Start a solo run and test a lane change (arrows or WASD, Space to jump). Check the network options separately before inviting a second player: multiplayer asks for a My Signet sign-in, solo play and the tests don't.
+
+## Reference
+
+- [README.md](https://github.com/decented/clusterflock/blob/main/README.md): running on desktop, building the APK and the desktop packages, releases, layout
+- [docs/SPEC.md](https://github.com/decented/clusterflock/blob/main/docs/SPEC.md): the build spec, from the simulation rules to the daily run
+- [crates/flock-core/README.md](https://github.com/decented/clusterflock/blob/main/crates/flock-core/README.md): the simulation crate's API guide
+- [docs/api/flock-session.md](https://github.com/decented/clusterflock/blob/main/docs/api/flock-session.md): match protocol, host authority and transports
+- [docs/api/flock-render.md](https://github.com/decented/clusterflock/blob/main/docs/api/flock-render.md): the renderer
+- [docs/api/flock-audio.md](https://github.com/decented/clusterflock/blob/main/docs/api/flock-audio.md): the sound bank and music
+- [docs/api/app-shell.md](https://github.com/decented/clusterflock/blob/main/docs/api/app-shell.md): the app shell, its screens and platform layer
+- [Cargo.toml](https://github.com/decented/clusterflock/blob/main/Cargo.toml): workspace members, version and build profiles
+
+## Code
+
+- [app/src/game/gesture.rs](https://github.com/decented/clusterflock/blob/main/app/src/game/gesture.rs): player input, where swipes, keys and controller presses become commands
+- [app/src/joystick.rs](https://github.com/decented/clusterflock/blob/main/app/src/joystick.rs): opt-in phone controller input for the desktop game (`JOYSTICK_PIPE=1`, six-byte samples on stdin)
+- [app/src/ui/screens/run.rs](https://github.com/decented/clusterflock/blob/main/app/src/ui/screens/run.rs): the run screen, which drives a match frame by frame
+- [app/src/release.rs](https://github.com/decented/clusterflock/blob/main/app/src/release.rs): the update channel, its relays and pinned keys
+
+## Build and release
+
+- [tools/build-apk.sh](https://github.com/decented/clusterflock/blob/main/tools/build-apk.sh): the Android APK, without Gradle
+- [tools/build-desktop.sh](https://github.com/decented/clusterflock/blob/main/tools/build-desktop.sh): the Linux `.deb` and AppImage (x86_64)
+- [tools/release/release.json](https://github.com/decented/clusterflock/blob/main/tools/release/release.json): the Nostr release channel that the in-app updater follows
+- [Releases](https://github.com/decented/clusterflock/releases): the APK and desktop packages, with their SHA-256
+- [Canonical repository](https://github.com/decented/clusterflock)
