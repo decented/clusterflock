@@ -36,7 +36,8 @@ pub const NO_CODE_ON_CLIPBOARD: &str = "No room code on the clipboard.";
 /// wrong version, or an unverified host.)
 pub fn is_transient(why: &str) -> bool {
     let base = online::friendly_failure(why);
-    [flock_session::net::INVITE_NO_ANSWER, "Code not found", "Couldn't reach the internet meeting points", "Found the host but couldn't connect", "didn't answer over the link", "Network problem"]
+    base == decented_net::FailReason::NoAnswer.to_string() ||
+        [flock_session::net::INVITE_NO_ANSWER, "Code not found", "Couldn't reach the internet meeting points", "Found the host but couldn't connect", "didn't answer over the link", "Network problem"]
         .iter()
         .any(|m| base.contains(m))
 }
@@ -734,6 +735,8 @@ mod tests {
 
     #[test]
     fn only_passing_trouble_is_retried() {
+        let why = flock_session::net::join_failure_text(&decented_net::FailReason::NoAnswer, decented_net::JoinStage::FindingHost);
+        assert!(is_transient(&why));
         assert!(is_transient("Code not found (check the code). [Looking up the room]"));
         assert!(!is_transient("Room full."));
         assert!(!is_transient("The host is running a different version of the game."));

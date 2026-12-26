@@ -137,7 +137,7 @@ pub fn join_invite_with_relay(
 }
 
 /// What a Keep that does not answer an invite join, or turns it away, means
-/// to the player. Fray words those for a code join ("Code not found"); an
+/// to the player. Fray words those for a code join; an
 /// invite has no code, and a revoked invite gets no answer at all.
 pub const INVITE_NO_ANSWER: &str = "The Keep didn't answer. The invite may have been revoked, or the Keep is offline.";
 pub const INVITE_NOT_ADMITTED: &str = "The Keep didn't let us in. The invite may have been revoked.";
@@ -163,6 +163,11 @@ pub fn join_failure_text(reason: &FailReason, stage: JoinStage) -> String {
 pub fn join_failure_text_for(reason: &FailReason, stage: JoinStage, invite: bool) -> String {
     match reason {
         FailReason::NoAnswer if invite => format!("{INVITE_NO_ANSWER} [{stage:?}]"),
+        FailReason::Network(detail) if invite && matches!(stage, JoinStage::FindingHost)
+            && detail.starts_with("A relay rejected a join offer and no host answered.") =>
+        {
+            format!("{INVITE_NO_ANSWER} [{stage:?}]")
+        }
         FailReason::NotAdmitted if invite => format!("{INVITE_NOT_ADMITTED} [{stage:?}]"),
         _ => format!("{reason} [{stage:?}]"),
     }
@@ -617,6 +622,17 @@ mod tests {
     use flock_core::InputFrame;
     use nostr::Keys;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn relay_rejection_preserves_the_distinction_between_codes_and_invites() {
+        let detail = "A relay rejected a join offer and no host answered. Check that both peers use a relay that accepts Fray room-code events.";
+        let reason = FailReason::Network(detail.into());
+        let text = |invite| join_failure_text_for(&reason, JoinStage::FindingHost, invite);
+        assert_eq!(text(true), format!("{INVITE_NO_ANSWER} [FindingHost]"));
+        assert_eq!(text(false), format!("{reason} [FindingHost]"));
+        let offline = FailReason::Network("offline".into());
+        assert_eq!(join_failure_text_for(&offline, JoinStage::FindingHost, true), format!("{offline} [FindingHost]"));
+    }
 
     #[test]
     fn transport_paths_distinguish_relay_from_direct_and_bluetooth() {
