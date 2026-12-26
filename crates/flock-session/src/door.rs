@@ -369,7 +369,8 @@ mod tests {
         assert_eq!(from_udp_door(joined(3, LinkPath::Local)), Some(joined(3, LinkPath::Lan)));
         assert_eq!(from_udp_door(joined(3, LinkPath::Direct)), Some(joined(3, LinkPath::Direct)));
         assert_eq!(from_udp_door(joined(3, LinkPath::Lan)), Some(joined(3, LinkPath::Lan)));
-        for claimed in [LinkPath::Lan, LinkPath::Direct, LinkPath::Bluetooth, LinkPath::Local] {
+        assert_eq!(from_udp_door(joined(3, LinkPath::Relayed)), Some(joined(3, LinkPath::Relayed)));
+        for claimed in [LinkPath::Lan, LinkPath::Direct, LinkPath::Relayed, LinkPath::Bluetooth, LinkPath::Local] {
             assert_eq!(from_bluetooth_door(0, joined(3, claimed)), Some(joined(3 + BT_BASE, LinkPath::Bluetooth)));
         }
         assert_eq!(from_bluetooth_door(0, HostNetEvent::Left { peer: 3 }), Some(HostNetEvent::Left { peer: 3 + BT_BASE }));

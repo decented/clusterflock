@@ -16,6 +16,8 @@ pub enum LinkPath {
     Local,
     Lan,
     Direct,
+    /// Network traffic via a UDP relay ingress.
+    Relayed,
     /// Over a fray virtual link (Bluetooth LE).
     Bluetooth,
 }

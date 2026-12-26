@@ -17,9 +17,9 @@ log = "0.4"
 rand = { version = "0.8", default-features = false, features = ["std"] }
 rand_pcg = "0.3"
 # QUIC rooms, the LAN beacon and Bluetooth virtual links; the persona check.
-decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23", optional = true }
+decented-net = { package = "fray-net", git = "https://github.com/forgesworn/fray", rev = "3ff3beec2f053b65ee0fc564b6cc2718c4a9fbe3", optional = true }
 # The invite link parsing (a Keep's invite links).
-fray-keep = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23", optional = true }
+fray-keep = { git = "https://github.com/forgesworn/fray", rev = "3ff3beec2f053b65ee0fc564b6cc2718c4a9fbe3", optional = true }
 decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "76e3ce3e299e13248166544cd35a111c64a1313a", optional = true }
 nostr = { version = "=0.44.8", default-features = false, features = ["nip44"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -34,4 +34,4 @@ path = "src/bin/flock-headless.rs"
 required-features = ["native"]
 
 [dev-dependencies]
-fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "7943b249bebcb32c6e7d892dbd4f554a8715ca23" }
+fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "3ff3beec2f053b65ee0fc564b6cc2718c4a9fbe3" }
