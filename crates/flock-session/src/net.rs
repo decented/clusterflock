@@ -137,10 +137,12 @@ pub fn join_invite_with_relay(
 }
 
 /// What a Keep that does not answer an invite join, or turns it away, means
-/// to the player. Fray words those for a code join; an
-/// invite has no code, and a revoked invite gets no answer at all.
+/// to the player. Fray's words are not used: an invite has no code, and a
+/// revoked invite gets no answer at all.
 pub const INVITE_NO_ANSWER: &str = "The Keep didn't answer. The invite may have been revoked, or the Keep is offline.";
 pub const INVITE_NOT_ADMITTED: &str = "The Keep didn't let us in. The invite may have been revoked.";
+/// What a room code that nobody answers means to the player.
+pub const CODE_NO_ANSWER: &str = "No game answered that code. Check the code and that the room is still open.";
 
 /// Join over a Bluetooth link (the radio's `connect` result).
 pub fn join_bluetooth(cfg: &NetConfig, id: &Identity, link: VirtualLink) -> QuicClient {
@@ -157,17 +159,25 @@ pub fn join_failure_text(reason: &FailReason, stage: JoinStage) -> String {
     join_failure_text_for(reason, stage, false)
 }
 
-/// As [`join_failure_text`]; `invite`: the join was by invite, so the two
-/// reasons a revoked invite produces are worded for a Keep. Every other
-/// reason, and every code join, keeps Fray's words.
+/// Whether a join by code or invite failed because no host answered it,
+/// a relay's refusal to carry the offer included. Fray reports that refusal
+/// only as `Network` text, so the one match on its words is here.
+fn nobody_answered(reason: &FailReason, stage: JoinStage) -> bool {
+    match reason {
+        FailReason::NoAnswer => true,
+        FailReason::Network(detail) => {
+            matches!(stage, JoinStage::FindingHost) && detail.starts_with("A relay rejected a join offer and no host answered.")
+        }
+        _ => false,
+    }
+}
+
+/// As [`join_failure_text`]. A join nobody answered is worded for what was
+/// dialled: a Keep (`invite`) or a room code. A Keep that turns an invite
+/// away is worded for a Keep too; every other reason keeps Fray's words.
 pub fn join_failure_text_for(reason: &FailReason, stage: JoinStage, invite: bool) -> String {
     match reason {
-        FailReason::NoAnswer if invite => format!("{INVITE_NO_ANSWER} [{stage:?}]"),
-        FailReason::Network(detail) if invite && matches!(stage, JoinStage::FindingHost)
-            && detail.starts_with("A relay rejected a join offer and no host answered.") =>
-        {
-            format!("{INVITE_NO_ANSWER} [{stage:?}]")
-        }
+        _ if nobody_answered(reason, stage) => format!("{} [{stage:?}]", if invite { INVITE_NO_ANSWER } else { CODE_NO_ANSWER }),
         FailReason::NotAdmitted if invite => format!("{INVITE_NOT_ADMITTED} [{stage:?}]"),
         _ => format!("{reason} [{stage:?}]"),
     }
@@ -623,15 +633,26 @@ mod tests {
     use nostr::Keys;
     use std::time::{Duration, Instant};
 
+    /// Fray's words for a relay refusing the offer (not exported by Fray).
+    const RELAY_REJECTED: &str = "A relay rejected a join offer and no host answered. Check that both peers use a relay that accepts Fray room-code events.";
+
     #[test]
-    fn relay_rejection_preserves_the_distinction_between_codes_and_invites() {
-        let detail = "A relay rejected a join offer and no host answered. Check that both peers use a relay that accepts Fray room-code events.";
-        let reason = FailReason::Network(detail.into());
-        let text = |invite| join_failure_text_for(&reason, JoinStage::FindingHost, invite);
-        assert_eq!(text(true), format!("{INVITE_NO_ANSWER} [FindingHost]"));
-        assert_eq!(text(false), format!("{reason} [FindingHost]"));
+    fn an_unanswered_join_is_worded_for_a_code_or_an_invite() {
+        for reason in [FailReason::NoAnswer, FailReason::Network(RELAY_REJECTED.into())] {
+            let text = |invite| join_failure_text_for(&reason, JoinStage::FindingHost, invite);
+            assert_eq!(text(true), format!("{INVITE_NO_ANSWER} [FindingHost]"), "{reason:?}");
+            assert_eq!(text(false), format!("{CODE_NO_ANSWER} [FindingHost]"), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn other_network_trouble_keeps_frays_words() {
         let offline = FailReason::Network("offline".into());
-        assert_eq!(join_failure_text_for(&offline, JoinStage::FindingHost, true), format!("{offline} [FindingHost]"));
+        let rejected = FailReason::Network(RELAY_REJECTED.into());
+        for invite in [false, true] {
+            assert_eq!(join_failure_text_for(&offline, JoinStage::FindingHost, invite), format!("{offline} [FindingHost]"));
+            assert_eq!(join_failure_text_for(&rejected, JoinStage::Connecting, invite), format!("{rejected} [Connecting]"));
+        }
     }
 
     #[test]
