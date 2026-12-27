@@ -686,6 +686,10 @@ impl ClientTransport for QuicClient {
         self.allowed_until = info.as_ref().map(|i| i.valid_until);
         Ok(info.map(|i| persona_npub(i.persona)))
     }
+
+    fn needs_own_persona(&self) -> bool {
+        self.dialled == Dialled::Online
+    }
 }
 
 fn unix_now() -> u64 {

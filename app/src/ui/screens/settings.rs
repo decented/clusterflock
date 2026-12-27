@@ -294,7 +294,7 @@ impl Screen for SettingsScreen {
                     dirty = true;
                 }
                 // first-run tips
-                let c = row(7, "Tips", Some("The swipe hints on your first run"));
+                let c = row(7, "Tips", Some("First-run swipe hints"));
                 let br = Rect::from_min_size(pos2(c.right() - 150.0, c.top() + 2.0), vec2(150.0, c.height() - 4.0));
                 if widgets::button(ui, br, "set-tips", &Btn::new("Show tips again").size(14.0)).clicked() && !keypad_open {
                     feedback::tap(ctx);

@@ -213,8 +213,9 @@ impl Screen for NearbyScreen {
                         let rr = Rect::from_center_size(r.center(), r.size() * scale);
                         widgets::panel(&clip, rr, 18.0);
                         icons::draw(&clip, Icon::Nearby, pos2(rr.left() + 30.0, rr.center().y), 28.0, theme::SAND);
-                        let name_size = art::fit_size(&clip, &room.name, theme::title, 20.0, rr.width() - 200.0);
-                        clip.text(pos2(rr.left() + 58.0, rr.center().y - 11.0), Align2::LEFT_CENTER, &room.name, theme::title(name_size), theme::TEXT);
+                        let name = online::plain_name(&room.name);
+                        let name_size = art::fit_size(&clip, &name, theme::title, 20.0, rr.width() - 200.0);
+                        clip.text(pos2(rr.left() + 58.0, rr.center().y - 11.0), Align2::LEFT_CENTER, name, theme::title(name_size), theme::TEXT);
                         clip.text(pos2(rr.left() + 58.0, rr.center().y + 13.0), Align2::LEFT_CENTER, format!("Same Wi-Fi  \u{b7}  {}", room.addr.ip()), theme::ui_medium(11.5), theme::TEXT_DIM);
                         let count = format!("{}/{}", room.player_count, room.max_players);
                         clip.text(pos2(rr.right() - 96.0, rr.center().y - 6.0), Align2::RIGHT_CENTER, count, theme::numbers(21.0), if full { theme::LASER } else { theme::GOLD });
@@ -294,7 +295,7 @@ impl Screen for NearbyScreen {
                 match online_flow::open_nearby(ctx, room) {
                     Ok(()) => {
                         self.stop(ctx);
-                        return Transition::Replace(Box::new(JoinScreen::connecting(Door::Nearby, &room.name)));
+                        return Transition::Replace(Box::new(JoinScreen::connecting(Door::Nearby, &online::plain_name(&room.name))));
                     }
                     Err(e) => ctx.say(e),
                 }

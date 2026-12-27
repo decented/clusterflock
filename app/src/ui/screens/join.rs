@@ -232,7 +232,7 @@ impl JoinScreen {
         self.door = Door::Online;
         self.invite = Some(invite);
         let host_hex = fray_keep::hex_encode(&invite.host_key);
-        self.label = keeps::load(ctx.data_dir).iter().find(|k| k.host_key == host_hex).map(|k| k.name.clone()).unwrap_or_else(|| keeps::display_name(None, &host_hex));
+        self.label = keeps::load(ctx.data_dir).iter().find(|k| k.host_key == host_hex).map(|k| online::plain_name(&k.name)).unwrap_or_else(|| keeps::display_name(None, &host_hex));
         self.attempt_invite(ctx, invite);
     }
 

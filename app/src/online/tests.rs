@@ -734,4 +734,75 @@ mod flow {
         assert!(c.relays.is_empty() && c.stun.is_empty() && !c.relay_fallback);
         assert!(!net_config(&dir).relays.is_empty(), "online play still does");
     }
+
+    /// A signed-in player the nearby host has down as a guest is told once,
+    /// quietly, and plays on; someone who is not signed in is told nothing.
+    #[test]
+    fn a_signed_in_player_the_host_could_not_check_is_told_once() {
+        let _slot = slot_lock();
+        for approved in [true, false] {
+            let mut a = Phone::new("Ann-unchecked", Box::new(LobbyScreen::new()));
+            let (net_h, id) = (quiet_net("unchecked-host"), net::test_identity());
+            let quic = net::host_room(&net_h, &id, "Ann's flock");
+            a.stash = Some(OnlineSession::network_host(net_h, id, quic, "Ann", 0, HostConfig::new(3)));
+            let room = listed(a.s());
+            let mut b = Phone::new("Bo-unchecked", Box::new(LobbyScreen::new()));
+            let mut s = OnlineSession::join_nearby(&quiet_net("unchecked-join").data_dir, &room, "Bo", 1).unwrap();
+            assert!(!s.approved, "no sign-in here");
+            // As if this phone's approval were good and only the host thought otherwise.
+            s.approved = approved;
+            b.stash = Some(s);
+            let told = run_until(&mut a, &mut b, 6, |_, b| b.toast().as_deref() == Some(crate::ui::screens::lobby::UNCHECKED_TEXT));
+            assert_eq!(told, approved);
+            assert_eq!(b.top(), "lobby");
+            assert!(b.s().lobby().is_some_and(|l| l.seats.len() == 2), "still playing");
+            assert!(!b.s().host_could_not_check_me(), "said once");
+        }
+    }
+
+    /// The app's own client link passes on which joins need the player's
+    /// persona: online ones, whatever happens on the link.
+    #[test]
+    fn only_a_nearby_dial_may_be_seated_as_a_guest() {
+        let (net, id) = (quiet_net("dials"), net::test_identity());
+        let room = LanRoom { name: "R".into(), code: "KWTQPM".into(), player_count: 1, max_players: 6, addr: "127.0.0.1:9".parse().unwrap(), token: Default::default() };
+        assert!(DetachedClient(Some(net::join_code(&net, &id, "KWTQPM"))).needs_own_persona());
+        assert!(DetachedClient(Some(net::join_invite(&net, &id, &[1; 32], id.pubkey().to_bytes()))).needs_own_persona());
+        assert!(!DetachedClient(Some(net::join_nearby(&net, &id, &room))).needs_own_persona());
+        let (a, _b) = decented_net::virtual_pair("joiner", "host", 8);
+        assert!(!DetachedClient(Some(net::join_bluetooth(&net, &id, a))).needs_own_persona());
+    }
+
+    /// Nothing is saved from a host who is not signed in, not even a pass that
+    /// names the very key its link proved. The signed-in host's is.
+    #[test]
+    fn a_pass_from_a_host_who_is_not_signed_in_saves_no_keep() {
+        let _slot = slot_lock();
+        for signed_in in [false, true] {
+            let net_h = quiet_net("pass-host");
+            let id = if signed_in { net::test_identity() } else { Identity::load_or_create(&quiet_net("pass-guest").data_dir).unwrap() };
+            let quic = net::host_room(&net_h, &id, "Tick \u{2714}\u{FE0F} Keep");
+            let mut h = OnlineSession::network_host(net_h, id.clone(), quic, "Ann", 0, HostConfig::new(3));
+            let room = listed(&h);
+            let mut j = OnlineSession::join_nearby(&quiet_net("pass-join").data_dir, &room, "Bo", 1).unwrap();
+            assert!(pump_until(&mut [&mut h, &mut j], 20, |s| s[1].lobby().is_some()));
+            let peer = 1..64;
+            let pass = flock_session::KeepPass { host_key: id.pubkey().to_bytes(), secret: [5; 32] };
+            let sent = peer.filter(|p| h.host.as_mut().unwrap().send_keep_pass(*p, pass.clone())).count();
+            assert_eq!(sent, 1, "one joiner");
+            let mut got = Vec::new();
+            for _ in 0..100 {
+                for s in [&mut h, &mut j] {
+                    s.pump(InputFrame::default());
+                    s.end_frame();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                got.extend(j.take_keep_passes());
+            }
+            assert_eq!(got.len(), signed_in as usize);
+            if signed_in {
+                assert!(!got[0].1.as_deref().unwrap_or("").contains('\u{2714}'), "{:?}", got[0].1);
+            }
+        }
+    }
 }

@@ -88,8 +88,14 @@ impl Snap {
 
 fn snap_of(s: &online::OnlineSession) -> Snap {
     let lobby = s.lobby();
+    // Whether the host is signed in is this phone's own finding, never what the
+    // host's list of seats says.
+    let guest = |x: &flock_session::proto::SeatView| {
+        let persona = if x.host && !s.is_host() { s.host_persona().is_some() } else { x.persona.is_some() };
+        !x.bot && !persona && s.joined_by() != JoinedBy::Offline
+    };
     let seats = lobby
-        .map(|l| l.seats.iter().map(|x| SeatRow { id: x.id, name: x.name.clone(), colour: x.colour, hat: x.hat, ready: x.ready, bot: x.bot, host: x.host, path: x.path, guest: !x.bot && x.persona.is_none() && s.joined_by() != JoinedBy::Offline }).collect())
+        .map(|l| l.seats.iter().map(|x| SeatRow { id: x.id, name: x.name.clone(), colour: x.colour, hat: x.hat, ready: x.ready, bot: x.bot, host: x.host, path: x.path, guest: guest(x) }).collect())
         .unwrap_or_default();
     Snap {
         is_host: s.is_host(),
@@ -135,6 +141,8 @@ pub struct LobbyScreen {
     /// The bot skill last chosen (the session does not report it back).
     bot_skill: BotSkill,
     last_notice: Option<String>,
+    /// Seconds the host has had this signed-in player down as a guest.
+    unchecked: f32,
 }
 
 impl Default for LobbyScreen {
@@ -159,6 +167,7 @@ impl LobbyScreen {
             asked_enable: false,
             bot_skill: BotSkill::NORMAL,
             last_notice: None,
+            unchecked: 0.0,
         }
     }
 
@@ -275,6 +284,10 @@ impl LobbyScreen {
         online_flow::leave_to_menu(ctx, say)
     }
 }
+
+/// Told to a signed-in player whose approval a nearby host could not check.
+pub const UNCHECKED_TEXT: &str = "The host couldn't check your sign-in, so you're playing as a guest.";
+const UNCHECKED_AFTER: f32 = 1.5;
 
 /// How the Bluetooth line reads for the host.
 struct BtLine {
@@ -397,6 +410,14 @@ impl Screen for LobbyScreen {
             }
         } else {
             self.last_notice = None;
+        }
+        // Said once, after a moment: an approval that is just ending is not this.
+        if online::with(|s| s.host_could_not_check_me()).unwrap_or(false) {
+            self.unchecked += ctx.dt;
+            if self.unchecked >= UNCHECKED_AFTER {
+                online::with(|s| s.told_not_checked());
+                ctx.say(UNCHECKED_TEXT);
+            }
         }
         match next {
             Next::Dead(why) => self.leave(ctx, Some(&why)),

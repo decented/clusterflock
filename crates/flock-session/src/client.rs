@@ -87,6 +87,8 @@ const MAX_QUEUED_EVENTS: usize = 2048;
 const MAX_PLACE_RESULTS: usize = 256;
 /// Text of a failed host check.
 pub const HOST_UNVERIFIED: &str = "Couldn't confirm the host's My Signet approval.";
+/// An online host seated this player as not signed in.
+pub const SEAT_UNVERIFIED: &str = "The host couldn't confirm your My Signet approval.";
 
 /// Where this player is in the flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -584,6 +586,23 @@ impl ClientSession {
         self.phase = ClientPhase::Failed(HOST_UNVERIFIED.into());
     }
 
+    /// Online, a seat without a persona is not played from: only a phone that
+    /// dialled the LAN door or Bluetooth itself plays as a guest.
+    fn check_own_seat(&mut self) {
+        let guest = self
+            .lobby
+            .as_ref()
+            .and_then(|l| l.seats.iter().find(|s| Some(s.id) == self.my_seat))
+            .is_some_and(|s| s.persona.is_none());
+        if guest && self.transport.needs_own_persona() && !self.phase.is_dead() {
+            log::warn!("[client] an online host seated us without a persona: leaving");
+            self.send(&ToHost::Leave);
+            self.transport.close();
+            self.phase = ClientPhase::Failed(SEAT_UNVERIFIED.into());
+            self.end_run_on_loss();
+        }
+    }
+
     fn on_net(&mut self, ev: ClientNetEvent, now: u64) {
         match ev {
             ClientNetEvent::Progress(s) => {
@@ -701,6 +720,7 @@ impl ClientSession {
                 } else if matches!(self.phase, ClientPhase::Connecting(_) | ClientPhase::Waiting) {
                     self.phase = ClientPhase::Lobby;
                 }
+                self.check_own_seat();
             }
             ToClient::KeepPass(pass) => {
                 // The rule of `fray_keep::accept_pass`: believe a pass only when
@@ -741,9 +761,12 @@ impl ClientSession {
                     }
                 }
             }
-            ToClient::Lobby(v) => {
+            ToClient::Lobby(mut v) => {
                 if v.seats.len() > proto::MAX_SEATS * 2 {
                     return;
+                }
+                for s in v.seats.iter_mut() {
+                    s.name = proto::sanitize_name(&s.name, "Player");
                 }
                 let back_to_lobby = v.phase == LobbyPhase::Lobby;
                 self.lobby = Some(v);
@@ -754,12 +777,16 @@ impl ClientSession {
                     self.results = None;
                     self.rematch_ends = None;
                 }
+                self.check_own_seat();
             }
-            ToClient::Start { config, start_host_ms, you, run } => {
+            ToClient::Start { mut config, start_host_ms, you, run } => {
                 // A match is joined only from a seat (the host check, if any,
                 // already passed: it is dropped above while pending).
                 if self.my_seat.is_none() {
                     return;
+                }
+                for p in config.players.iter_mut() {
+                    p.name = proto::sanitize_name(&p.name, "Player");
                 }
                 self.on_start(config, start_host_ms, you, run);
             }

@@ -385,7 +385,12 @@ host-side admission gate and the client's invite join, below).
   attestation, on the same Wi-Fi too. An attestation that does not verify is dropped: not
   stored, forwarded or shown. A refused joiner is disconnected, not banned.
 - A joiner accepts a host with no valid attestation only where this phone dialled the LAN
-  door or Bluetooth itself. A join by code or invite refuses one, whatever path it took.
+  door or Bluetooth itself. A join by code or invite refuses one, whatever path it took,
+  and also leaves a host that seats this player without a persona, whatever the host says.
+  Nearby, a signed-in player seated as a guest is told so once. No Keep is saved from a
+  host who is not signed in.
+- Names are chosen, not checked: ticks, badge-like symbols, private-use characters, variation
+  selectors and invisible characters are taken out by the host and again by each client.
 - An approval that runs out mid-game: an online player is dropped and an online game is
   left; a nearby player, or a nearby-only room, carries on as a guest. No host migration and
   no arming here, so nothing else depends on everyone being verified.

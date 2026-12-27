@@ -177,6 +177,9 @@ impl ClientTransport for DetachedClient {
     fn verify_host(&mut self, attestation: &str) -> Result<Option<String>, String> {
         self.0.as_mut().ok_or("closed")?.verify_host(attestation)
     }
+    fn needs_own_persona(&self) -> bool {
+        self.0.as_ref().is_some_and(|q| q.needs_own_persona())
+    }
 }
 
 impl Drop for DetachedClient {
@@ -259,6 +262,8 @@ pub struct OnlineSession {
     net: Option<(NetConfig, Identity)>,
     /// Hosting without an online door ([`OnlineSession::host_nearby`]).
     nearby_only: bool,
+    /// Joined nearby with a valid approval of this player's own.
+    approved: bool,
     by: JoinedBy,
     code: Option<String>,
     clock: LoopClock,
@@ -301,6 +306,7 @@ impl OnlineSession {
             link,
             net: None,
             nearby_only: false,
+            approved: false,
             by,
             code: None,
             clock: LoopClock::real(),
@@ -400,7 +406,9 @@ impl OnlineSession {
         let id = crate::account::identity_for_nearby(&net.data_dir)?;
         log::info!("online: joining a nearby room at {}", room.addr);
         let link = net::join_nearby(&net, &id, room);
-        Ok(Self::network_client(link, name, colour, JoinedBy::Nearby))
+        let mut s = Self::network_client(link, name, colour, JoinedBy::Nearby);
+        s.approved = net::own_persona(&id).is_some();
+        Ok(s)
     }
 
     /// Join a Bluetooth game found by [`ble_seen`]. The player waits
@@ -420,7 +428,9 @@ impl OnlineSession {
     pub(crate) fn bluetooth_client(radio: Arc<dyn Ble>, net: &NetConfig, id: &Identity, seen: &BleSeen, name: &str, colour: u8) -> Result<OnlineSession, String> {
         let link = radio.connect(&seen.device_id)?;
         log::info!("online: joining a Bluetooth game, room {}", seen.advert.room_label());
-        Ok(Self::network_client(net::join_bluetooth(net, id, link), name, colour, JoinedBy::Bluetooth))
+        let mut s = Self::network_client(net::join_bluetooth(net, id, link), name, colour, JoinedBy::Bluetooth);
+        s.approved = net::own_persona(id).is_some();
+        Ok(s)
     }
 
     pub(crate) fn network_client(link: QuicClient, name: &str, colour: u8, by: JoinedBy) -> OnlineSession {
@@ -627,10 +637,21 @@ impl OnlineSession {
             JoinedBy::Nearby | JoinedBy::Bluetooth | JoinedBy::Offline => false,
         }
     }
+    /// Joined nearby with a valid approval, and the host seated this player as
+    /// a guest all the same: it could not check them (a wrong clock, say).
+    pub fn host_could_not_check_me(&self) -> bool {
+        self.approved
+            && self.me.lobby().zip(self.me.my_seat()).is_some_and(|(l, id)| l.seats.iter().any(|s| s.id == id && s.persona.is_none()))
+    }
+    /// The player was told so ([`Self::host_could_not_check_me`]): once a session.
+    pub fn told_not_checked(&mut self) {
+        self.approved = false;
+    }
     /// This player's approval ran out or they signed out during a nearby game,
     /// which goes on. A host stops showing a persona; a joiner's host sees to
     /// it for them. Idempotent.
     pub fn approval_ended(&mut self) {
+        self.approved = false;
         if let Some((_, id)) = self.net.as_mut().filter(|(_, id)| id.attestation().is_some_and(|a| !a.is_empty())) {
             // Fray has no public way to take an attestation off an identity; an
             // empty one verifies for nobody.
@@ -669,7 +690,7 @@ impl OnlineSession {
     /// (`fray_keep::accept_pass`), and the engine saves it to My Keeps.
     /// None from a host who is not signed in: a Keep always is.
     pub fn take_keep_passes(&mut self) -> Vec<(flock_session::KeepPass, Option<String>)> {
-        let name = self.me.host_identity().map(|h| h.name.clone());
+        let name = self.host_name();
         let verified = self.me.host_persona().is_some();
         self.me.take_keep_passes().into_iter().filter(|_| verified).map(|p| (p, name.clone())).collect()
     }
@@ -891,7 +912,7 @@ pub const KEEP_REMOVED_TEXT: &str = "You were removed from this Keep.";
 
 /// A name the host chose (a Keep may be a stranger's), as plain short text.
 pub fn plain_name(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control() && !crate::keeps::is_invisible(*c)).take(60).collect()
+    flock_session::proto::plain_text(name).chars().filter(|c| !crate::keeps::is_invisible(*c)).take(60).collect()
 }
 
 /// Strip the transport's " [Stage]" suffix from a failure text.

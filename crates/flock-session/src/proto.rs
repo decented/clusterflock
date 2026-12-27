@@ -417,21 +417,39 @@ pub fn chunk<T: Serialize + Clone>(items: &[T], wrap: impl Fn(Vec<T>) -> ToClien
     out
 }
 
-/// Characters a typed name may not carry: marks that read as "checked", and
-/// the invisible ones that reorder or hide text.
+/// Characters a name someone chose may not carry: marks that read as "checked"
+/// or as a badge, and the invisible ones that restyle, reorder or hide text.
+/// No letter or digit of any script is one.
 fn misleading(c: char) -> bool {
     matches!(
         c,
-        '\u{2611}' | '\u{2705}' | '\u{2713}' | '\u{2714}' | '\u{1F5F8}' | '\u{1F5F9}' // ticks
-            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        // Ticks, and the square root sign that passes for one.
+        '\u{221A}' | '\u{237B}' | '\u{2611}' | '\u{2705}' | '\u{2713}' | '\u{2714}' | '\u{1F5F8}' | '\u{1F5F9}' | '\u{1FBB1}'
+            // Stars and rosettes, medals, shields, seals, locks and keys.
+            | '\u{2605}' | '\u{2606}' | '\u{2721}'..='\u{274B}' | '\u{2B50}' | '\u{2B51}' | '\u{1F31F}'
+            | '\u{1F396}' | '\u{1F397}' | '\u{1F3C5}' | '\u{1F947}'..='\u{1F949}' | '\u{1F530}' | '\u{1F6E1}'
+            | '\u{1F4AE}' | '\u{1F4AF}' | '\u{1F197}' | '\u{1F50F}'..='\u{1F513}' | '\u{1F5DD}'
+            // Private use: whatever the font draws there (ours has icons).
+            | '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}'
+            // Variation selectors (emoji style), tags, joiners, direction marks, blanks.
+            | '\u{FE00}'..='\u{FE0F}' | '\u{E0000}'..='\u{E0FFF}'
+            | '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+            | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
     )
 }
 
-/// Clean a display name: control characters, ticks and invisible characters
-/// out, trimmed, at most [`NAME_CHARS`] characters; empty becomes `fallback`.
+/// `raw` without control characters and without anything that could make a
+/// chosen name look checked or hide part of it. For every such name shown,
+/// whoever sent it.
+pub fn plain_text(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control() && !misleading(*c)).collect()
+}
+
+/// Clean a display name: [`plain_text`], trimmed, at most [`NAME_CHARS`]
+/// characters; empty becomes `fallback`. Both ends do it: the host for what a
+/// joiner sends, a client for what a host sends.
 pub fn sanitize_name(raw: &str, fallback: &str) -> String {
-    let s: String = raw.chars().filter(|c| !c.is_control() && !misleading(*c)).collect();
-    let s: String = s.trim().chars().take(NAME_CHARS).collect();
+    let s: String = plain_text(raw).trim().chars().take(NAME_CHARS).collect();
     if s.is_empty() {
         fallback.to_string()
     } else {

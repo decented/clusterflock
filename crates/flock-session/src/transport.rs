@@ -110,6 +110,13 @@ pub trait ClientTransport: Send {
     fn verify_host(&mut self, _attestation: &str) -> Result<Option<String>, String> {
         Err("this link has no host key to check".into())
     }
+    /// The host must seat this player with a persona. By how this phone
+    /// dialled, never by what the host says: true for an online join, false
+    /// where a guest may play (it dialled the LAN door or Bluetooth itself)
+    /// and for in-process links.
+    fn needs_own_persona(&self) -> bool {
+        false
+    }
 }
 
 /// A host transport with no remote side (a room nobody can join): the host's

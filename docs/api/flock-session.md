@@ -190,7 +190,12 @@ Bluetooth doors (`QuicHost::set_nearby_guests(true)` and
 `flock-headless` and any host with an admission gate leave them off. There is no
 Accept step on the LAN door: anyone on the same Wi-Fi can join. By code or
 invite every joiner needs a valid approval, and so does the host; a host that
-turns a guest away gives `Failed(net::GUEST_REFUSED)`.
+turns a guest away gives `Failed(net::GUEST_REFUSED)`, and a host that seats an
+online joiner without a persona is left with `Failed(client::SEAT_UNVERIFIED)`
+(`ClientTransport::needs_own_persona`: a transport that wraps another must pass
+it on). Nearby, `s.host_could_not_check_me()` says a signed-in player was seated
+as a guest. Show a name from outside the lobby (a room, a Keep) through
+`online::plain_name`; seat and match names arrive cleaned.
 
 Desktop: `gameflock --fake-ble` uses an in-memory radio shared by all
 engines in the process.

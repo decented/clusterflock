@@ -9,12 +9,46 @@ use decented_net::{LanRoom, Listener, ListenerConfig, RoomInfo};
 use decented_signet::attestation::{unsigned_attestation, VALIDITY_SECS};
 use flock_core::InputFrame;
 
-use crate::client::{ClientPhase, ClientSession, HOST_UNVERIFIED};
+use crate::client::{ClientPhase, ClientSession, HOST_UNVERIFIED, SEAT_UNVERIFIED};
 use crate::door::{HostLink, Radio};
 use crate::host::{HostAuthority, HostConfig, HOST_NOT_SIGNED_IN};
 use crate::net::{self, Admission, Identity, NetConfig, QuicClient, QuicHost};
-use crate::proto::{SeatPath, SeatView, MAX_SEATS};
-use crate::transport::LinkPath;
+use crate::proto::{SeatPath, SeatView, ToClient, MAX_SEATS};
+use crate::transport::{HostNetEvent, HostTransport, LinkPath, PeerKey};
+
+/// A dishonest host's transport: whoever joined, it says they are close by and
+/// not signed in, and that it needs no checking itself.
+struct Liar(HostLink<QuicHost>);
+impl HostTransport for Liar {
+    fn poll(&mut self) -> Option<HostNetEvent> {
+        let ev = self.0.poll()?;
+        Some(match ev {
+            HostNetEvent::Joined { peer, .. } => {
+                self.0.send_reliable(peer, crate::proto::encode(&ToClient::HostAttestation(String::new())));
+                HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None }
+            }
+            ev => ev,
+        })
+    }
+    fn send_reliable(&mut self, peer: PeerKey, bytes: Vec<u8>) {
+        self.0.send_reliable(peer, bytes)
+    }
+    fn send_lossy(&mut self, peer: PeerKey, bytes: Vec<u8>) {
+        self.0.send_lossy(peer, bytes)
+    }
+    fn kick(&mut self, peer: PeerKey) {
+        self.0.kick(peer)
+    }
+    fn set_open(&mut self, open: bool) {
+        self.0.set_open(open)
+    }
+    fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
+        self.0.rtt_ms(peer)
+    }
+    fn shutdown(&mut self) {
+        self.0.shutdown()
+    }
+}
 
 struct FakeRadio;
 impl Radio for FakeRadio {
@@ -57,6 +91,15 @@ struct Room {
 impl Room {
     /// `guests`: the room lets people close by play without signing in.
     fn new(id: Identity, guests: bool) -> Room {
+        Room::open(id, guests, false)
+    }
+
+    /// [`Room::new`] by a host that lies about who joined ([`Liar`]).
+    fn dishonest(id: Identity) -> Room {
+        Room::open(id, true, true)
+    }
+
+    fn open(id: Identity, guests: bool, liar: bool) -> Room {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("flock-guest-{}-{n}", std::process::id()));
@@ -78,14 +121,13 @@ impl Room {
         }
         let started = Instant::now();
         while !lan.is_ready() {
-            use crate::transport::HostTransport;
             assert!(lan.poll().is_none());
             assert!(started.elapsed() < Duration::from_secs(10), "room not ready: {:?}", lan.failure());
             std::thread::sleep(Duration::from_millis(2));
         }
         let link = HostLink::new(lan);
         link.start_bluetooth(Box::new(bluetooth), Box::new(FakeRadio)).unwrap();
-        let mut host = HostAuthority::new(Box::new(link.clone()), HostConfig { nearby_guests: guests, ..HostConfig::new(3) });
+        let mut host = HostAuthority::new(if liar { Box::new(Liar(link.clone())) } else { Box::new(link.clone()) }, HostConfig { nearby_guests: guests, ..HostConfig::new(3) });
         let own = net::own_persona(&id);
         host.set_host_identity(own.as_ref().map(|o| o.0.clone()), own.map(|o| o.1));
         Room { listener, hub, id, cfg, link, host, radio, start: Instant::now(), dir }
@@ -357,9 +399,81 @@ fn a_host_approval_that_runs_out_ends_only_an_online_join() {
     assert!(code.phase().is_dead(), "{:?}", code.phase());
 }
 
+/// What a host says never makes an online join a nearby one: a signed-in host
+/// that seats an approved player as a guest is left by whoever joined by code
+/// or invite, though the link is a LAN one. The same lie nearby costs nothing.
 #[test]
-fn a_typed_name_cannot_carry_a_tick_or_hidden_text() {
-    assert_eq!(crate::proto::sanitize_name("Ada \u{2713}\u{2705}", "x"), "Ada");
-    assert_eq!(crate::proto::sanitize_name("\u{202E}adA\u{200B}", "x"), "adA");
-    assert_eq!(crate::proto::sanitize_name("\u{2714}", "x"), "x");
+fn a_dishonest_host_cannot_make_an_online_joiner_a_guest() {
+    let mut room = Room::dishonest(net::test_identity());
+    let me = net::test_identity();
+    for mut c in [room.by_code(&me), room.by_invite(&me)] {
+        assert!(!room.settle(&mut c), "{:?}", c.phase());
+        assert_eq!(*c.phase(), ClientPhase::Failed(SEAT_UNVERIFIED.into()));
+    }
+    let mut lan = room.by_lan(&me);
+    assert!(room.settle(&mut lan), "{:?}", lan.phase());
+    assert!(lan.host_persona().is_some(), "an unasked-for empty attestation changes nothing");
+}
+
+/// The same host, not signed in: refused by code and invite before it is
+/// listened to, on the first try and on the next.
+#[test]
+fn a_dishonest_host_who_is_not_signed_in_is_never_joined_online() {
+    let mut room = Room::dishonest(Identity::ephemeral());
+    let me = net::test_identity();
+    for mut c in [room.by_code(&me), room.by_code(&me), room.by_invite(&me)] {
+        assert!(!room.settle(&mut c), "{:?}", c.phase());
+        assert_eq!(*c.phase(), ClientPhase::Failed(HOST_UNVERIFIED.into()));
+        assert!(c.lobby().is_none() && c.my_seat().is_none());
+    }
+    let mut lan = room.by_lan(&me);
+    assert!(room.settle(&mut lan), "{:?}", lan.phase());
+    assert_eq!(lan.host_persona(), None);
+}
+
+#[test]
+fn a_typed_name_cannot_look_checked_or_hide_text() {
+    use crate::proto::sanitize_name;
+    for mark in [
+        "\u{2713}", "\u{2714}\u{FE0F}", "\u{2705}", "\u{2611}", "\u{1F5F8}", "\u{1F6E1}\u{FE0F}", "\u{1F396}", "\u{1F3C5}", "\u{2B50}", "\u{272A}",
+        "\u{1F512}", "\u{1F530}", "\u{E123}", "\u{FE0F}", "\u{E0067}", "\u{200B}", "\u{3164}",
+    ] {
+        assert_eq!(sanitize_name(&format!("Ada {mark}"), "x"), "Ada", "{mark:?}");
+        assert_eq!(sanitize_name(mark, "x"), "x", "{mark:?}");
+    }
+    assert_eq!(sanitize_name("\u{202E}adA\u{200B}", "x"), "adA");
+    // Ordinary letters, accents and digits of every script stay.
+    for name in ["Zo\u{EB}", "\u{141}ukasz", "\u{416}\u{435}\u{43D}\u{44F}", "\u{395}\u{3BB}\u{3AD}\u{3BD}\u{3B7}", "\u{645}\u{62D}\u{645}\u{62F}", "\u{5D3}\u{5E0}\u{5D4}",
+        "\u{92A}\u{94D}\u{930}\u{93F}\u{92F}\u{93E}", "\u{E2A}\u{E21}\u{E0A}\u{E32}\u{E22}", "\u{674E}\u{5C0F}\u{9F99}", "\u{305F}\u{308D}\u{3046}", "\u{BBFC}\u{C900}", "O'Neil-2"] {
+        assert_eq!(sanitize_name(name, "x"), name);
+    }
+}
+
+/// A joiner cleans the names its host sends too: the host may be anyone.
+#[test]
+fn a_ticked_name_from_a_host_is_shown_without_the_tick() {
+    let (clock, t) = crate::LoopClock::manual();
+    let hub = crate::LoopbackHub::new(clock, 1);
+    let link = hub.connect_as(crate::LoopbackConfig::PERFECT, LinkPath::Lan, None);
+    let mut c = ClientSession::new(Box::new(link), "Bo", 0);
+    let mut h = hub.host();
+    let seat = |id: u8, name: &str| SeatView { id, name: name.into(), colour: id, hat: 255, ready: false, bot: false, host: id == 0, path: SeatPath::Network, persona: None, player: None };
+    let mut now = 1;
+    let mut sent = false;
+    while c.lobby().is_none() {
+        now += 1;
+        t.store(now, std::sync::atomic::Ordering::Relaxed);
+        assert!(now < 200, "no lobby: {:?}", c.phase());
+        if let Some(HostNetEvent::Joined { peer, .. }) = h.poll() {
+            let mut lobby = HostAuthority::new(Box::new(crate::transport::NullHostTransport), HostConfig::new(1)).lobby_view();
+            lobby.seats = vec![seat(0, "Ann \u{2714}\u{FE0F}"), seat(1, "\u{2705}")];
+            h.send_reliable(peer, crate::proto::encode(&ToClient::Welcome { proto: crate::proto::PROTO_VERSION, seat: 1 }));
+            h.send_reliable(peer, crate::proto::encode(&ToClient::Lobby(lobby)));
+            sent = true;
+        }
+        c.update(now, InputFrame::default());
+    }
+    assert!(sent);
+    let names: Vec<&str> = c.lobby().unwrap().seats.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Ann", "Player"]);
 }
