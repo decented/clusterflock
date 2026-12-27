@@ -388,9 +388,18 @@ host-side admission gate and the client's invite join, below).
 - Links that say nothing. A linked peer that sends no `Hello` within 10 s is dropped, without
   a ban (`HELLO_MS`; someone waiting for Accept has said it and keeps their own 60 s). Each
   door takes 15 links beside the host (`MAX_LINKS`), more than the seats and the Accept queue
-  need, and when only two places are left it drops silent peers at once: guests first, the
-  oldest first. The authority alone decides who is seated. The Nearby beacon counts links and
-  carries this larger size, so the Nearby list shows it capped at six and never says "full".
+  need, and when only two places are left it drops silent peers at once, the oldest first. An
+  approval counts for nothing here, because anyone can sign one for themselves. Players who
+  are seated or waiting for Accept are never dropped for room. A new joiner is therefore safe
+  until as many newer links have come as the door has places for silent ones: at five new links
+  a second, 2.6 s at an empty door and less as players take places. Known limit: a flood of
+  connections still costs the host one handshake each, which is accepted on a local network.
+- A full room. The authority alone decides who is seated. The doors stay open in the lobby
+  when all six places are taken, so a joiner by Wi-Fi, code or Bluetooth is told "That game is
+  full." (`Closed("lobby full")`). They close when the match starts. A joiner then reads that it
+  has already started, that no game answered the code, or, from a Nearby listing older than the
+  start, that the host didn't let them in. The Nearby beacon counts links at the Wi-Fi door, silent ones too and Bluetooth
+  players not at all, so the Nearby list shows the count capped at six and never says "full".
 - A joiner accepts a host with no valid attestation only where this phone dialled the LAN
   door or Bluetooth itself. A join by code or invite refuses one, whatever path it took,
   and also leaves a host that, once this player is seated, lists the seat with no persona or

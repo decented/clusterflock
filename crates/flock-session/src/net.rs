@@ -174,6 +174,8 @@ pub fn join_invite_with_relay(
 /// revoked invite gets no answer at all.
 pub const INVITE_NO_ANSWER: &str = "The Keep didn't answer. The invite may have been revoked, or the Keep is offline.";
 pub const INVITE_NOT_ADMITTED: &str = "The Keep didn't let us in. The invite may have been revoked.";
+/// A join turned away because every place is taken.
+pub const GAME_FULL: &str = "That game is full.";
 /// What a room code that nobody answers means to the player.
 pub const CODE_NO_ANSWER: &str = "No game answered that code. Check the code and that the room is still open.";
 
@@ -208,11 +210,13 @@ fn nobody_answered(reason: &FailReason, stage: JoinStage) -> bool {
 
 /// As [`join_failure_text`]. A join nobody answered is worded for what was
 /// dialled: a Keep (`invite`) or a room code. A Keep that turns an invite
-/// away is worded for a Keep too; every other reason keeps Fray's words.
+/// away is worded for a Keep too, and a door with no place left says
+/// [`GAME_FULL`]; every other reason keeps Fray's words.
 pub fn join_failure_text_for(reason: &FailReason, stage: JoinStage, invite: bool) -> String {
     match reason {
         _ if nobody_answered(reason, stage) => format!("{} [{stage:?}]", if invite { INVITE_NO_ANSWER } else { CODE_NO_ANSWER }),
         FailReason::NotAdmitted if invite => format!("{INVITE_NOT_ADMITTED} [{stage:?}]"),
+        FailReason::RoomFull => format!("{GAME_FULL} [{stage:?}]"),
         _ => format!("{reason} [{stage:?}]"),
     }
 }
@@ -778,6 +782,13 @@ mod tests {
             let text = |invite| join_failure_text_for(&reason, JoinStage::FindingHost, invite);
             assert_eq!(text(true), format!("{INVITE_NO_ANSWER} [FindingHost]"), "{reason:?}");
             assert_eq!(text(false), format!("{CODE_NO_ANSWER} [FindingHost]"), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_door_with_no_place_left_says_the_game_is_full() {
+        for invite in [false, true] {
+            assert_eq!(join_failure_text_for(&FailReason::RoomFull, JoinStage::Handshake, invite), "That game is full. [Handshake]");
         }
     }
 

@@ -762,7 +762,7 @@ mod tests {
                 assert!(is_transient(&why), "{why}");
             }
         }
-        assert!(!is_transient("Room full."));
+        assert!(!is_transient(flock_session::net::GAME_FULL));
         assert!(!is_transient("The host is running a different version of the game."));
     }
 }

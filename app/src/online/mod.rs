@@ -928,7 +928,7 @@ pub fn friendly_failure(why: &str) -> String {
 /// What the host's close reasons mean to a player.
 pub fn closed_text(why: &str) -> String {
     match why {
-        "lobby full" => "Room full. Ask the host to make space, or start your own game.".into(),
+        "lobby full" => net::GAME_FULL.into(),
         "kicked" => "The host removed you from the game.".into(),
         "left" => "You left the game.".into(),
         "not admitted" => "The host couldn't let you in.".into(),

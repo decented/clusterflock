@@ -784,9 +784,10 @@ impl HostTransport for Script {
     fn shutdown(&mut self) {}
 }
 
-/// Which silent peers go first, and who never does.
+/// Which silent peers go first, and who never does. An approval changes nothing:
+/// anyone can sign one for themselves.
 #[test]
-fn a_filling_door_drops_its_oldest_silent_guests_and_no_one_who_spoke() {
+fn a_filling_door_drops_its_oldest_silent_links_and_no_one_who_spoke() {
     let (tx, rx) = std::sync::mpsc::channel();
     let dropped = Dropped::default();
     let mut host = HostAuthority::new(Box::new(Script(rx, dropped.clone())), HostConfig { nearby_guests: true, ..HostConfig::new(1) });
@@ -815,7 +816,7 @@ fn a_filling_door_drops_its_oldest_silent_guests_and_no_one_who_spoke() {
     assert_eq!(took(), [0; 0], "places are left");
     join(50, LinkPath::Lan, false);
     host.update(100);
-    assert_eq!(took(), [10], "the oldest guest makes room, not the approved player who came before");
+    assert_eq!(took(), [2], "the oldest makes room, approved or not");
     // Bluetooth is a door of its own.
     join(103, LinkPath::Bluetooth, false);
     host.update(101);
@@ -826,7 +827,7 @@ fn a_filling_door_drops_its_oldest_silent_guests_and_no_one_who_spoke() {
     host.update(HELLO_MS + 200);
     let mut gone = took();
     gone.sort_unstable();
-    let mut want: Vec<PeerKey> = std::iter::once(2).chain(11..10 + room_left).chain([50, 103]).collect();
+    let mut want: Vec<PeerKey> = (10..10 + room_left).chain([50, 103]).collect();
     want.sort_unstable();
     assert_eq!(gone, want);
     assert_eq!((host.human_count(), host.pending_joiners().len()), (1, 2));
@@ -836,4 +837,215 @@ fn a_filling_door_drops_its_oldest_silent_guests_and_no_one_who_spoke() {
     let mut gone = took();
     gone.sort_unstable();
     assert_eq!(gone, [101, 102]);
+}
+
+/// The links a door holds before it drops silent ones to keep two places free.
+const HELD: usize = MAX_LINKS - 1 - 2;
+
+impl Room {
+    /// Peers linked through one door, whether or not they have said Hello.
+    fn linked(&self, bluetooth: bool) -> usize {
+        if bluetooth {
+            self.link.bluetooth_peers()
+        } else {
+            self.link.with_lan(|q| q.admissions().len())
+        }
+    }
+
+    fn by_door(&self, id: &Identity, bluetooth: bool) -> ClientSession {
+        if bluetooth {
+            self.by_bluetooth(id)
+        } else {
+            self.by_lan(id)
+        }
+    }
+
+    /// `c` leaves, and the host has seen it go.
+    fn empty_seat(&mut self, mut c: ClientSession) {
+        c.leave();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.host.human_count() > 0 {
+            assert!(Instant::now() < deadline, "still seated");
+            self.step(&mut c);
+        }
+    }
+}
+
+/// Every place a door keeps for links is held by one that says nothing, and is
+/// again before each player comes. The silent links may all carry an approval
+/// they signed themselves: guests and approved players get in all the same.
+#[test]
+fn a_door_held_by_silent_links_lets_every_player_in_whatever_approval_the_links_show() {
+    for bluetooth in [false, true] {
+        for silent in ["approved", "guests", "mixed"] {
+            let mut room = Room::new(net::test_identity(), true);
+            let mut quiet = Vec::new();
+            for k in 0..10 {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while room.linked(bluetooth) < HELD {
+                    let approved = silent == "approved" || (silent == "mixed" && quiet.len() % 2 == 0);
+                    let id = if approved { net::test_identity() } else { Identity::ephemeral() };
+                    let before = room.linked(bluetooth);
+                    quiet.push(room.silent(&id, bluetooth));
+                    let opened = Instant::now();
+                    while room.linked(bluetooth) <= before && opened.elapsed() < Duration::from_secs(2) {
+                        room.host_for(5, 0);
+                    }
+                    assert!(Instant::now() < deadline, "the door was never filled");
+                }
+                // Five guests and five approved players, in turn.
+                let guest = k % 2 == 0;
+                let mut c = room.by_door(&if guest { Identity::ephemeral() } else { net::test_identity() }, bluetooth);
+                let case = format!("bluetooth {bluetooth}, silent {silent}, player {k}, guest {guest}");
+                assert!(room.settle(&mut c), "{case}: {:?}", c.phase());
+                assert_eq!(room.seat(&c).persona.is_none(), guest, "{case}");
+                room.empty_seat(c);
+            }
+        }
+    }
+}
+
+/// Five new silent links a second at one door, half of them "approved", for as
+/// long as it takes: guests and approved players get in. This is the ordinary
+/// case, on real links; the next test says what is guaranteed.
+#[test]
+fn a_steady_flood_of_silent_links_does_not_keep_players_out() {
+    for bluetooth in [false, true] {
+        let mut room = Room::new(net::test_identity(), true);
+        let mut quiet = Vec::new();
+        let started = Instant::now();
+        let mut flood = |room: &Room| {
+            while started.elapsed().as_millis() as usize / 200 > quiet.len() {
+                let id = if quiet.len() % 2 == 0 { net::test_identity() } else { Identity::ephemeral() };
+                quiet.push(room.silent(&id, bluetooth));
+                if bluetooth {
+                    // The radio hands links over a few at a time.
+                    break;
+                }
+            }
+        };
+        while started.elapsed() < Duration::from_secs(4) {
+            flood(&room);
+            room.host_for(10, 0);
+        }
+        for k in 0..4 {
+            let id = if k % 2 == 0 { Identity::ephemeral() } else { net::test_identity() };
+            let mut c = room.by_door(&id, bluetooth);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while c.lobby().is_none() {
+                assert!(!c.phase().is_dead() && Instant::now() < deadline, "bluetooth {bluetooth}, player {k}: {:?}", c.phase());
+                flood(&room);
+                room.step(&mut c);
+                if let Some(p) = room.host.pending_joiners().first().map(|p| p.peer) {
+                    room.host.accept_pending(p);
+                }
+            }
+            room.empty_seat(c);
+        }
+    }
+}
+
+/// What is guaranteed under a steady flood, to the millisecond, and no more.
+/// A door has 13 places for links. Whoever has said Hello keeps theirs; the
+/// silent share the rest, and the oldest goes first. So a joiner is safe until
+/// as many newer links have come as there are places for silent ones. At five
+/// a second that is 2.6 s at an empty door, 1.8 s with four players seated
+/// through it, and 0.6 s at a Bluetooth door with five seated and five waiting.
+/// A joiner slower than that is dropped, without a ban, and may try again; a
+/// faster flood makes the time shorter.
+#[test]
+fn under_a_steady_flood_a_joiner_has_this_long_to_say_hello() {
+    const EVERY_MS: u64 = 200;
+    for path in [LinkPath::Lan, LinkPath::Bluetooth] {
+        let bluetooth = path == LinkPath::Bluetooth;
+        // Who has already said Hello: up to five seated, then up to five waiting.
+        for spoke in 0..=if bluetooth { 10 } else { 5u32 } {
+            for in_time in [true, false] {
+                let case = format!("{path:?}, {spoke} spoke, in time {in_time}");
+                let (tx, rx) = std::sync::mpsc::channel();
+                let dropped = Dropped::default();
+                let mut host = HostAuthority::new(Box::new(Script(rx, dropped.clone())), HostConfig { nearby_guests: true, ..HostConfig::new(1) });
+                let join = |peer: PeerKey, approved: bool| {
+                    tx.send(HostNetEvent::Joined { peer, path, persona: approved.then(|| format!("npub1{peer}")) }).unwrap();
+                };
+                let hello = |peer: PeerKey| {
+                    let m = ToHost::Hello { proto: crate::proto::PROTO_VERSION, name: "x".into(), colour: 0, hat: 255 };
+                    tx.send(HostNetEvent::Reliable { peer, bytes: crate::proto::encode(&m) }).unwrap();
+                };
+                for peer in 1..=spoke {
+                    join(peer, false);
+                    hello(peer);
+                    host.update(1);
+                    if bluetooth && peer <= 5 {
+                        assert!(host.accept_pending(peer), "{case}");
+                    }
+                }
+                let mut next: PeerKey = 100;
+                let mut flood = |host: &mut HostAuthority, at: u64| {
+                    join(next, next % 2 == 0);
+                    next += 1;
+                    host.update(at);
+                };
+                // The door is full of silent links well before the joiner comes.
+                (1..=20).for_each(|k| flood(&mut host, k * EVERY_MS));
+                let came = 20 * EVERY_MS;
+                const JOINER: PeerKey = 5000;
+                join(JOINER, false);
+                host.update(came);
+                let places = HELD as u64 - spoke as u64;
+                for k in 1..places {
+                    flood(&mut host, came + k * EVERY_MS);
+                }
+                assert!(!dropped.lock().unwrap().contains(&JOINER), "{case}");
+                if in_time {
+                    hello(JOINER);
+                    host.update(came + places * EVERY_MS - 1);
+                }
+                (places..places + 20).for_each(|k| flood(&mut host, came + k * EVERY_MS));
+                let gone = dropped.lock().unwrap().clone();
+                assert_eq!(gone.contains(&JOINER), !in_time, "{case}");
+                assert!(gone.iter().all(|p| *p > spoke), "{case}: someone who spoke was dropped");
+                assert_eq!(host.human_count() + host.pending_joiners().len(), spoke as usize + usize::from(in_time), "{case}");
+                // Those who came last are never the ones to go.
+                assert!((next - places as PeerKey + 1..next).all(|p| !gone.contains(&p)), "{case}");
+            }
+        }
+    }
+}
+
+// ─── a full room ────────────────────────────────────────────────────────────
+
+/// Every seat is taken: whoever comes next is told so in the host's own words,
+/// by the Nearby list (seen before or after the last seat went), by code and by
+/// Bluetooth. When a seat is free again they get in.
+#[test]
+fn a_full_room_says_it_is_full_at_every_door() {
+    let mut room = Room::new(net::test_identity(), true);
+    let seen_before = room.listed();
+    let mut seated = Vec::new();
+    for _ in 0..MAX_SEATS {
+        let mut c = room.by_lan(&Identity::ephemeral());
+        assert!(room.settle(&mut c), "{:?}", c.phase());
+        seated.push(c);
+    }
+    room.host_for(100, 0);
+    assert_eq!(room.host.human_count(), MAX_SEATS);
+    let late = |room: &Room, listing: &LanRoom| ClientSession::new(Box::new(net::join_nearby(&room.cfg, &Identity::ephemeral(), listing)), "Late", 0);
+    let joins = [
+        ("seen before", late(&room, &seen_before)),
+        ("seen now", late(&room, &room.listed())),
+        ("code", room.by_code(&net::test_identity())),
+        ("bluetooth", room.by_bluetooth(&Identity::ephemeral())),
+        ("bluetooth, approved", room.by_bluetooth(&net::test_identity())),
+    ];
+    for (route, mut c) in joins {
+        assert!(!room.settle(&mut c), "{route}");
+        assert_eq!(*c.phase(), ClientPhase::Closed("lobby full".into()), "{route}");
+    }
+    assert_eq!((room.host.human_count(), room.host.pending_joiners().len()), (MAX_SEATS, 0));
+    let mut gone = seated.pop().expect("six");
+    gone.leave();
+    room.run_for(&mut gone, 300);
+    let mut c = late(&room, &seen_before);
+    assert!(room.settle(&mut c), "{:?}", c.phase());
 }

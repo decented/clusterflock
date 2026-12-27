@@ -208,8 +208,9 @@ impl Screen for NearbyScreen {
                     let e = widgets::enter(t, 1 + i);
                     widgets::staged(ui, e, vec2(0.0, 28.0), |ui, off| {
                         let r = r.translate(off);
-                        // Everyone linked, even who has yet to say Hello, so it never means "full":
-                        // a full room is not advertised, and its host says so to who still tries.
+                        // Everyone linked over Wi-Fi, even who has yet to say Hello, and nobody on
+                        // Bluetooth. So it never means "full": a full room is still listed, and its
+                        // host tells whoever tries.
                         let seats = room.max_players.min(MAX_SEATS as u8);
                         let resp = ui.interact(r.intersect(list), egui::Id::new(("nearby-row", i)), egui::Sense::click());
                         let (scale, _) = widgets::press_fx(ui, egui::Id::new(("nearby-row", i)), &resp);

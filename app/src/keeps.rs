@@ -537,7 +537,7 @@ mod tests {
             assert!(!text.contains(flock_session::net::CODE_NO_ANSWER));
         }
         assert_eq!(invite_failure_text("Sign in with My Signet to play."), "Sign in with My Signet to play.");
-        assert_eq!(invite_failure_text("Room full. Ask the host to make space, or start your own game."), "Room full. Ask the host to make space, or start your own game.");
+        assert_eq!(invite_failure_text(flock_session::net::GAME_FULL), "That game is full.");
     }
 
     #[test]

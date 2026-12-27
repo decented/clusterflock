@@ -24,8 +24,11 @@
 //!   messages are ignored.
 //! * A linked peer that says no Hello within [`HELLO_MS`] is dropped, without
 //!   a ban. A door has more places ([`MAX_LINKS`]) than the room has seats, and
-//!   while few are left the silent peers go at once, guests first and the
-//!   oldest first, so links that say nothing cannot keep a player out.
+//!   while few are left the silent peers go at once, the oldest first. An
+//!   approval counts for nothing here: anyone can sign one for themselves.
+//! * A full room stays open in the lobby, so that whoever comes is told
+//!   `Closed("lobby full")` instead of being refused by the transport, which
+//!   does not know why.
 //! * After acceptance a Bluetooth joiner is sent the host's attestation
 //!   (`ToClient::HostAttestation`) to verify the host it could not check
 //!   before joining. A host that is not signed in sends it empty, in a room
@@ -652,20 +655,25 @@ impl HostAuthority {
     /// Drop the linked peers that have said no Hello for too long, and sooner
     /// where a door is running out of places: someone reconnecting over and
     /// over must not keep it full. Not a ban. Waiting joiners have said Hello.
+    ///
+    /// The oldest go first whatever approval they carry (it may be their own
+    /// work). So a link is dropped for room only when every other silent link
+    /// at its door is newer, and a new one has the time it takes that many
+    /// others to arrive to say Hello.
     fn drop_unspoken(&mut self, now: u64) {
         let is_bt = |l: &Link| l.path == LinkPath::Bluetooth;
-        let mut unspoken: Vec<(bool, u64, PeerKey, bool)> = self
+        let mut unspoken: Vec<(u64, PeerKey, bool)> = self
             .links
             .iter()
             .filter(|(p, _)| **p < LOCAL_PEER_BASE && !self.by_peer.contains_key(p) && !self.pending.iter().any(|w| w.peer == **p))
-            .map(|(p, l)| (l.persona.is_some(), l.since, *p, is_bt(l)))
+            .map(|(p, l)| (l.since, *p, is_bt(l)))
             .collect();
-        // Guests before approved players, the oldest first.
+        // The oldest first; of those that came together, the lower peer number.
         unspoken.sort_unstable();
         for bluetooth in [false, true] {
             let linked = self.links.iter().filter(|(p, l)| **p < LOCAL_PEER_BASE && is_bt(l) == bluetooth).count();
             let mut over = linked.saturating_sub(MAX_LINKS - 1 - FREE_LINKS);
-            for &(_, since, peer, _) in unspoken.iter().filter(|u| u.3 == bluetooth) {
+            for &(since, peer, _) in unspoken.iter().filter(|u| u.2 == bluetooth) {
                 if over == 0 && now.saturating_sub(since) <= HELLO_MS {
                     continue;
                 }
@@ -1133,7 +1141,9 @@ impl HostAuthority {
             }
         }
         self.send_snapshots();
-        let open = self.phase == HostPhase::Lobby && self.humans.len() < MAX_SEATS;
+        // Open when full too: `on_hello` says why there is no seat, and a door
+        // that is shut could only say that the game has started.
+        let open = self.phase == HostPhase::Lobby;
         if self.open != Some(open) {
             self.open = Some(open);
             self.transport.set_open(open);

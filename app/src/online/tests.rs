@@ -141,8 +141,10 @@ fn words() {
     assert_eq!(crate::platform::parse_join_link(&join_link("ABCDEF")), Some("ABCDEF".into()));
     assert_eq!(spaced_code("KWTQPM"), "KWT QPM");
     assert_eq!(dead_text(&ClientPhase::HostLeft).as_deref(), Some("The host left the game."));
-    assert_eq!(friendly_failure("Room full. [Connecting]"), "Room full.");
-    assert!(closed_text("lobby full").starts_with("Room full"));
+    // A full room reads the same whether its host says so or its door does.
+    let door = net::join_failure_text(&decented_net::FailReason::RoomFull, decented_net::JoinStage::Handshake);
+    assert_eq!(dead_text(&ClientPhase::Failed(door)).as_deref(), Some("That game is full."));
+    assert_eq!(dead_text(&ClientPhase::Closed("lobby full".into())).as_deref(), Some("That game is full."));
     assert!(dead_text(&ClientPhase::Lobby).is_none());
     assert_eq!(quality(Some(50)), 0);
     assert_eq!(quality(Some(500)), 2);
