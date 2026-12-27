@@ -14,11 +14,6 @@ use crate::ui::theme;
 use egui::{pos2, Pos2};
 use std::path::PathBuf;
 
-/// Screens that need online approval from My Signet (see `Account::online_allowed`).
-/// The router wraps a push/cut/replace to one of these in the approval screen
-/// when approval is missing: the multiplayer menu and everything behind it.
-const ONLINE_SCREENS: &[&str] = &["multiplayer", "join", "nearby", "bluetooth", "lobby", "host", "friends", "keeps"];
-
 /// Screens a join link may open the join flow over (the menu family and Home).
 const LINK_OK_ON: &[&str] = &["home", "multiplayer", "join", "nearby", "bluetooth", "keeps", "settings"];
 
@@ -112,6 +107,19 @@ pub struct Engine {
     pass_saver: crate::keeps::PassSaver,
 }
 
+/// My Signet is needed for online play only: a screen that is about playing
+/// online ([`Screen::needs_online`]) is wrapped in the sign-in or approval
+/// screen while the player may not. Solo, practice, the multiplayer menu, and
+/// Bluetooth and same Wi-Fi play open as they are.
+fn gated(next: Box<dyn Screen>, account: &Option<crate::account::Account>) -> Box<dyn Screen> {
+    use crate::ui::screens::account::AccountScreen;
+    match account {
+        Some(a) if next.needs_online() && !a.signed_in() => Box::new(AccountScreen::login_for(next)),
+        Some(a) if next.needs_online() && !a.online_allowed() => Box::new(AccountScreen::online(Some(next))),
+        _ => next,
+    }
+}
+
 impl Engine {
     pub fn new(first: Box<dyn Screen>, profile: Profile, data_dir: PathBuf, opts: Options, platform: Box<dyn Platform>, haptics: Box<dyn Haptics>) -> Engine {
         let egui = egui::Context::default();
@@ -122,13 +130,7 @@ impl Engine {
         updates.set_user_relays(crate::platform::relays());
         // Staged screenshots and unit harnesses have no persisted accounts or sockets.
         let account = if opts.shot.is_some() || cfg!(test) { None } else { Some(crate::account::Account::open(&data_dir)) };
-        // My Signet is needed for multiplayer only: solo and practice start
-        // with no account and no network.
-        let first = match &account {
-            Some(a) if ONLINE_SCREENS.contains(&first.name()) && !a.signed_in() => Box::new(crate::ui::screens::account::AccountScreen::login(first)) as Box<dyn Screen>,
-            Some(a) if ONLINE_SCREENS.contains(&first.name()) && !a.online_allowed() => Box::new(crate::ui::screens::account::AccountScreen::online(Some(first))),
-            _ => first,
-        };
+        let first = gated(first, &account);
         Engine {
             router: Router::new(first),
             svc: Services {
@@ -357,26 +359,30 @@ impl Engine {
         }
     }
 
-    /// Keep account work alive. Sign-in is asked for only on the way into a
-    /// multiplayer screen (see `apply`), never for solo or practice.
+    /// Keep account work alive. Sign-in is asked for only on the way into
+    /// online play (see [`gated`]).
     fn account_upkeep(&mut self) {
-        let mut needs_login = false;
-        if let Some(account) = &mut self.svc.account {
-            account.tick(self.svc.platform.as_mut());
-            needs_login = !account.signed_in() && ONLINE_SCREENS.contains(&self.router.top().name());
-            // Online approval withdrawn (or signed out) mid-session: leave the room.
-            if !account.online_allowed() && crate::online::is_some() {
-                crate::online::leave();
-                self.svc.toast = Some(crate::ui::screens::Toast { text: "My Signet approval ended, so you left the game.".into(), left: 4.0 });
-            }
-            if let Some(name) = account.name() {
-                self.svc.profile.name = crate::platform::data_dir::sanitize_name(&name, "Flocker");
-            }
+        let Some(account) = &mut self.svc.account else { return };
+        account.tick(self.svc.platform.as_mut());
+        let allowed = account.online_allowed();
+        let name = account.name().map(|n| crate::platform::data_dir::sanitize_name(&n, "Flocker"));
+        self.svc.profile.set_persona_name(name, allowed);
+        if allowed {
+            return;
         }
-        if needs_login && self.router.top().name() != "signin" {
-            self.clear_touches();
-            self.router = Router::new(Box::new(crate::ui::screens::account::AccountScreen::login(
-                Box::new(crate::ui::screens::home::HomeScreen::new()))));
+        // Approval withdrawn or run out (or signed out) during a game: an
+        // online one is left, a nearby one goes on without a persona.
+        match crate::online::with(|s| {
+            if !s.needs_approval() {
+                s.approval_ended();
+            }
+            s.needs_approval()
+        }) {
+            Some(true) => {
+                crate::online::leave();
+                self.svc.toast = Some(Toast { text: "My Signet approval ended, so you left the game.".into(), left: 4.0 });
+            }
+            Some(false) | None => {}
         }
     }
 
@@ -413,19 +419,11 @@ impl Engine {
     /// the game to the background and the loop goes on.
     fn apply(&mut self, t: crate::ui::screens::Transition) -> bool {
         use crate::ui::screens::Transition;
-        let gated = |next: &dyn Screen, account: &Option<crate::account::Account>| ONLINE_SCREENS.contains(&next.name()) && account.as_ref().is_some_and(|a| !a.signed_in() || !a.online_allowed());
-        let signed_in = self.svc.account.as_ref().is_none_or(|a| a.signed_in());
-        let ask = |next: Box<dyn Screen>| {
-            if signed_in {
-                Box::new(crate::ui::screens::account::AccountScreen::online(Some(next))) as Box<dyn Screen>
-            } else {
-                Box::new(crate::ui::screens::account::AccountScreen::login_for(next)) as Box<dyn Screen>
-            }
-        };
+        let account = &self.svc.account;
         let t = match t {
-            Transition::Push(next) if gated(next.as_ref(), &self.svc.account) => Transition::Push(ask(next)),
-            Transition::Cut(next) if gated(next.as_ref(), &self.svc.account) => Transition::Cut(ask(next)),
-            Transition::Replace(next) if gated(next.as_ref(), &self.svc.account) => Transition::Replace(ask(next)),
+            Transition::Push(next) => Transition::Push(gated(next, account)),
+            Transition::Cut(next) => Transition::Cut(gated(next, account)),
+            Transition::Replace(next) => Transition::Replace(gated(next, account)),
             other => other,
         };
         match self.router.apply(t) {
@@ -634,15 +632,29 @@ mod account_tests {
     }
 
     #[test]
-    fn multiplayer_asks_a_signed_out_player_to_sign_in_and_back_returns() {
+    fn online_play_asks_a_signed_out_player_to_sign_in_and_back_returns() {
         let _slot = crate::online::TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut e, dir) = signed_out_engine("mp", Box::new(SettingsScreen::new()));
-        e.apply(Transition::Push(Box::new(crate::ui::screens::multiplayer::MultiplayerScreen::new())));
+        let (mut e, dir) = signed_out_engine("mp", Box::new(crate::ui::screens::multiplayer::MultiplayerScreen::new()));
         for _ in 0..30 { e.frame(1.0 / 60.0, (1080, 2400), 3.0, egui::RawInput::default()); }
-        assert_eq!(e.router.names(), ["settings", "signin"]);
+        assert_eq!(e.router.names(), ["multiplayer"], "the menu itself asks for nothing");
+        e.apply(Transition::Push(Box::new(crate::ui::screens::join::JoinScreen::new())));
+        for _ in 0..30 { e.frame(1.0 / 60.0, (1080, 2400), 3.0, egui::RawInput::default()); }
+        assert_eq!(e.router.names(), ["multiplayer", "signin"]);
         e.request_back();
         for _ in 0..30 { e.frame(1.0 / 60.0, (1080, 2400), 3.0, egui::RawInput::default()); }
-        assert_eq!(e.router.names(), ["settings"]);
+        assert_eq!(e.router.names(), ["multiplayer"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The account page for a signed-out player is the page to sign in on, not
+    /// a bounce back to Home.
+    #[test]
+    fn my_signet_opens_for_a_signed_out_player() {
+        let _slot = crate::online::TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut e, dir) = signed_out_engine("manage", Box::new(SettingsScreen::new()));
+        e.apply(Transition::Push(Box::new(crate::ui::screens::account::AccountScreen::manage())));
+        for _ in 0..60 { e.frame(1.0 / 60.0, (1080, 2400), 3.0, egui::RawInput::default()); }
+        assert_eq!(e.router.names(), ["settings", "play_online"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
@@ -716,17 +728,27 @@ mod multiplayer_tests {
     use super::*;
     use crate::haptics::NoHaptics;
     use crate::platform::os::RecordingPlatform;
-    use crate::ui::screens::{self, bluetooth::BluetoothScreen, join::JoinScreen, lobby::LobbyScreen, multiplayer::MultiplayerScreen, nearby::NearbyScreen};
+    use crate::keeps::JoinTarget;
+    use crate::ui::screens::{self, bluetooth::BluetoothScreen, join::JoinScreen, keeps::KeepsScreen, lobby::LobbyScreen, multiplayer::MultiplayerScreen, nearby::NearbyScreen, online_common::Door};
 
     #[test]
-    fn every_multiplayer_screen_is_behind_the_online_approval_gate() {
-        let names = [MultiplayerScreen::new().name(), JoinScreen::new().name(), NearbyScreen::new().name(), BluetoothScreen::new().name(), LobbyScreen::new().name()];
-        for n in names {
-            assert!(ONLINE_SCREENS.contains(&n), "{n} is not in ONLINE_SCREENS");
+    fn only_screens_about_playing_online_are_behind_the_approval_gate() {
+        let _slot = crate::online::TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::online::leave();
+        let invite = JoinTarget::Invite { host_key: [1; 32], secret: [2; 32] };
+        for online in [JoinScreen::new(), JoinScreen::with_code("KWTQPM"), JoinScreen::with_target(invite), JoinScreen::rejoining([1; 32], [2; 32])] {
+            assert!(online.needs_online());
         }
-        // Solo, practice and settings never need it.
-        for n in ["home", "settings", "run", "practice", "results"] {
-            assert!(!ONLINE_SCREENS.contains(&n), "{n} must not need approval");
+        assert!(KeepsScreen::new().needs_online());
+        assert!(!MultiplayerScreen::new().needs_online());
+        assert!(!NearbyScreen::new().needs_online());
+        assert!(!BluetoothScreen::new().needs_online());
+        for door in [Door::Nearby, Door::Bluetooth] {
+            assert!(!JoinScreen::connecting(door, "Room").needs_online(), "{door:?}");
+        }
+        assert!(!LobbyScreen::new().needs_online(), "no room, nothing to approve");
+        for name in ["splash", "home", "settings"] {
+            assert!(!screens::by_name(name).unwrap().needs_online(), "{name} must not need approval");
         }
     }
 

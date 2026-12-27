@@ -432,6 +432,9 @@ fn shift(ev: HostNetEvent) -> HostNetEvent {
         HostNetEvent::Left { peer } => HostNetEvent::Left {
             peer: peer + LOCAL_PEER_BASE,
         },
+        HostNetEvent::ApprovalEnded { peer } => HostNetEvent::ApprovalEnded {
+            peer: peer + LOCAL_PEER_BASE,
+        },
         HostNetEvent::Reliable { peer, bytes } => HostNetEvent::Reliable {
             peer: peer + LOCAL_PEER_BASE,
             bytes,
@@ -455,6 +458,7 @@ impl HostTransport for MuxHostTransport {
             let peer = match &ev {
                 HostNetEvent::Joined { peer, .. }
                 | HostNetEvent::Left { peer }
+                | HostNetEvent::ApprovalEnded { peer }
                 | HostNetEvent::Reliable { peer, .. }
                 | HostNetEvent::Lossy { peer, .. } => *peer,
             };

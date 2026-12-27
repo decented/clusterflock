@@ -25,10 +25,14 @@ pub enum LinkPath {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostNetEvent {
     /// A peer connected and passed the transport's admission (QUIC: its My
-    /// Signet attestation verified for the runtime key it proved). `path` is
-    /// decided by the host's own door; `persona` is the verified persona
-    /// (`npub1...`).
+    /// Signet attestation verified for the runtime key it proved, or it is
+    /// close by in a room that lets guests in). `path` is decided by the
+    /// host's own door; `persona` is the verified persona (`npub1...`), `None`
+    /// for a guest.
     Joined { peer: PeerKey, path: LinkPath, persona: Option<String> },
+    /// A seated peer's approval ran out, and it stays because it is close by
+    /// in a room that lets guests in: from now on it has no persona.
+    ApprovalEnded { peer: PeerKey },
     Left { peer: PeerKey },
     Reliable { peer: PeerKey, bytes: Vec<u8> },
     Lossy { peer: PeerKey, bytes: Vec<u8> },
@@ -45,6 +49,7 @@ pub struct HostIdentity {
     pub npub: String,
     /// The host's verified My Signet persona (`npub1...`), when the link
     /// checked it at connect time (online/Nearby; Bluetooth checks later).
+    /// `None` on a Nearby join: the host is not signed in.
     pub persona: Option<String>,
 }
 
@@ -59,6 +64,9 @@ pub enum ClientNetEvent {
     Failed(String),
     Reliable(Vec<u8>),
     Lossy(Vec<u8>),
+    /// The host's approval ran out on a nearby join: the game goes on with a
+    /// host who is not signed in.
+    HostApprovalEnded,
     /// The connection to the host ended.
     Disconnected { host_left: bool, reason: String },
 }
@@ -96,8 +104,10 @@ pub trait ClientTransport: Send {
         false
     }
     /// Verify the host's My Signet attestation (JSON) for the host key this
-    /// link proved. `Ok` carries the host's persona (`npub1...`).
-    fn verify_host(&mut self, _attestation: &str) -> Result<String, String> {
+    /// link proved. `Ok` carries the host's persona (`npub1...`), or `None`
+    /// when the host is not signed in and this link may play with one all the
+    /// same (a Bluetooth join).
+    fn verify_host(&mut self, _attestation: &str) -> Result<Option<String>, String> {
         Err("this link has no host key to check".into())
     }
 }

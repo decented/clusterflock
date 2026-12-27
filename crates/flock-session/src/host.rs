@@ -24,7 +24,11 @@
 //!   messages are ignored.
 //! * After acceptance a Bluetooth joiner is sent the host's attestation
 //!   (`ToClient::HostAttestation`) to verify the host it could not check
-//!   before joining.
+//!   before joining. A host that is not signed in sends it empty, in a room
+//!   that lets guests in ([`HostConfig::nearby_guests`]); any other room turns
+//!   the joiner away.
+//! * A guest (`Joined` with no persona) has a seat with no persona. Who may be
+//!   one is the transport's decision (`QuicHost::set_nearby_guests`).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -62,7 +66,7 @@ pub const BOT_ID_BASE: u8 = 100;
 /// The reason a client is given when the host leaves (`ClientPhase::HostLeft`).
 pub const HOST_LEFT: &str = "host left";
 /// A Bluetooth joiner is turned away when the host has no My Signet
-/// attestation to show it.
+/// attestation to show it and the room lets no guests in.
 pub const HOST_NOT_SIGNED_IN: &str = "host not signed in";
 
 /// The longest reason [`HostAuthority::remove_peer_with_reason`] sends.
@@ -88,11 +92,16 @@ pub struct HostConfig {
     /// Start when every human is ready (and again for rematches).
     pub auto_start: bool,
     pub tuning: Tuning,
+    /// People close by may play without signing in, the host included. Only a
+    /// room a phone hosts sets it; default `false`. It is never stored, so a
+    /// configuration read back lets no guests in.
+    #[serde(skip)]
+    pub nearby_guests: bool,
 }
 
 impl HostConfig {
     pub fn new(seed: u64) -> HostConfig {
-        HostConfig { seed, bot_skill: BotSkill::NORMAL, auto_start: true, tuning: Tuning::default() }
+        HostConfig { seed, bot_skill: BotSkill::NORMAL, auto_start: true, tuning: Tuning::default(), nearby_guests: false }
     }
 }
 
@@ -124,7 +133,8 @@ pub struct PendingJoiner {
     pub peer: PeerKey,
     /// The name it typed (self-chosen: show it beside the persona).
     pub name: String,
-    /// Its verified My Signet persona (`npub1...`), from the transport.
+    /// Its verified My Signet persona (`npub1...`), from the transport;
+    /// `None` for a guest, who is not signed in.
     pub persona: Option<String>,
     /// Host time it knocked (ms).
     pub since: u64,
@@ -598,6 +608,18 @@ impl HostAuthority {
                 self.pending.retain(|p| p.peer != peer);
                 self.on_left(peer);
             }
+            HostNetEvent::ApprovalEnded { peer } => {
+                if let Some(l) = self.links.get_mut(&peer) {
+                    l.persona = None;
+                }
+                for p in self.pending.iter_mut().filter(|p| p.peer == peer) {
+                    p.persona = None;
+                }
+                for h in self.humans.iter_mut().filter(|h| h.peer == peer) {
+                    h.persona = None;
+                    self.lobby_dirty = true;
+                }
+            }
             HostNetEvent::Reliable { peer, bytes } => self.on_reliable(peer, &bytes),
             HostNetEvent::Lossy { peer, bytes } => self.on_lossy(peer, &bytes),
         }
@@ -773,7 +795,7 @@ impl HostAuthority {
             self.refuse(peer, "match in progress");
             return false;
         }
-        if path == SeatPath::Bluetooth && self.host_attestation.is_none() {
+        if path == SeatPath::Bluetooth && self.host_attestation.is_none() && !self.cfg.nearby_guests {
             // The joiner would verify the host after Accept and fail: refuse
             // now, with the reason, rather than seat someone who cannot stay.
             self.refuse(peer, HOST_NOT_SIGNED_IN);
@@ -821,9 +843,9 @@ impl HostAuthority {
         self.by_peer.insert(peer, id);
         self.send(peer, &ToClient::Welcome { proto: PROTO_VERSION, seat: id });
         if path == SeatPath::Bluetooth {
-            if let Some(a) = self.host_attestation.clone() {
-                self.send(peer, &ToClient::HostAttestation(a));
-            }
+            // Empty: this host is not signed in, and there is nothing to check.
+            let a = self.host_attestation.clone().unwrap_or_default();
+            self.send(peer, &ToClient::HostAttestation(a));
         }
         self.send(peer, &ToClient::Lobby(self.lobby_view()));
         self.lobby_dirty = true;

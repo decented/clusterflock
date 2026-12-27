@@ -122,7 +122,9 @@ pub enum ToClient {
     /// The host's own My Signet attestation (JSON). Sent to Bluetooth joiners
     /// after acceptance: their transport could not check it before joining
     /// (fray withholds it from the radio-range welcome), so the client
-    /// verifies it now against the host key QUIC proved.
+    /// verifies it now against the host key QUIC proved. Empty when the host
+    /// is not signed in (a client built before that existed refuses it, as an
+    /// attestation that does not verify).
     HostAttestation(String),
     /// A Keep's way back in, sent once to a player the Keep has admitted
     /// (appended last: variant index 13). A client built before it cannot
@@ -191,8 +193,9 @@ pub struct SeatView {
     /// The host's own player.
     pub host: bool,
     /// The seat's verified My Signet persona (`npub1...`), when the host
-    /// verified one (every network joiner; the host's own seat when it has an
-    /// attestation; never bots).
+    /// verified one (every online joiner; the host's own seat when it has an
+    /// attestation; never bots). `None` on a person's seat: a guest, not
+    /// signed in, known only by the name they typed.
     pub persona: Option<String>,
     pub path: SeatPath,
     /// `PlayerId` in the current match (from `Start` on), `None` in the lobby.
@@ -414,10 +417,20 @@ pub fn chunk<T: Serialize + Clone>(items: &[T], wrap: impl Fn(Vec<T>) -> ToClien
     out
 }
 
-/// Clean a display name: control characters out, trimmed, at most
-/// [`NAME_CHARS`] characters; empty becomes `fallback`.
+/// Characters a typed name may not carry: marks that read as "checked", and
+/// the invisible ones that reorder or hide text.
+fn misleading(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2611}' | '\u{2705}' | '\u{2713}' | '\u{2714}' | '\u{1F5F8}' | '\u{1F5F9}' // ticks
+            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
+/// Clean a display name: control characters, ticks and invisible characters
+/// out, trimmed, at most [`NAME_CHARS`] characters; empty becomes `fallback`.
 pub fn sanitize_name(raw: &str, fallback: &str) -> String {
-    let s: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let s: String = raw.chars().filter(|c| !c.is_control() && !misleading(*c)).collect();
     let s: String = s.trim().chars().take(NAME_CHARS).collect();
     if s.is_empty() {
         fallback.to_string()

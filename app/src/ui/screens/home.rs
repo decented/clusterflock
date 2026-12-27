@@ -143,7 +143,7 @@ impl Screen for HomeScreen {
         let tm = ctx.time as f32;
         let mut out = Transition::None;
         let (best_m, best_coins) = (ctx.profile.best_distance_m, ctx.profile.best_coins);
-        let name = ctx.profile.name.clone();
+        let name = ctx.profile.play_name().to_string();
         let wallet = ctx.profile.wallet;
         let line = self.daily.line(ctx.profile);
         let daily_play = ctx.profile.daily.as_ref().map(|d| (d.seed, d.height));

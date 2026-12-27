@@ -1,26 +1,28 @@
-//! Sign-in is required to play; My Signet separately approves online play.
+//! Sign in with My Signet, which also approves online play. Reached only on the
+//! way into online play (and from Settings and the multiplayer menu to manage the
+//! account), and it always offers the way on without one: nearby play.
 
 use super::{common, Ctx, Screen, Transition};
-use crate::ui::{theme, widgets::{self, Btn}};
-use egui::{pos2, vec2, Align2, Rect};
+use crate::ui::{feedback, theme, widgets::{self, Btn}};
+use egui::{pos2, vec2, Rect};
 
 pub struct AccountScreen {
     online: bool,
-    mandatory: bool,
     next: Option<Box<dyn Screen>>,
     t: f32,
     manage: bool,
+    /// Managing, and the player was signed in: once signed out, go back.
+    was_in: bool,
     confirm_signout: bool,
 }
 
 impl AccountScreen {
-    pub fn login(next: Box<dyn Screen>) -> Self { Self { online: false, mandatory: true, next: Some(next), t: 0.0, manage: false, confirm_signout: false } }
-    /// Sign-in on the way into multiplayer: Back returns to where the player
-    /// came from (solo and practice never need an account).
-    pub fn login_for(next: Box<dyn Screen>) -> Self { Self { mandatory: false, ..Self::login(next) } }
-    pub fn online(next: Option<Box<dyn Screen>>) -> Self { Self { online: true, mandatory: false, next, t: 0.0, manage: false, confirm_signout: false } }
+    /// Sign-in on the way into online play: Back returns to where the player
+    /// came from.
+    pub fn login_for(next: Box<dyn Screen>) -> Self { Self { online: false, ..Self::online(Some(next)) } }
+    pub fn online(next: Option<Box<dyn Screen>>) -> Self { Self { online: true, next, t: 0.0, manage: false, was_in: false, confirm_signout: false } }
     pub fn manage() -> Self { Self { manage: true, ..Self::online(None) } }
-    pub fn sample() -> Self { Self { online: false, mandatory: true, next: None, t: 0.0, manage: false, confirm_signout: false } }
+    pub fn sample() -> Self { Self { online: false, ..Self::online(None) } }
 }
 
 impl Screen for AccountScreen {
@@ -29,19 +31,23 @@ impl Screen for AccountScreen {
         common::begin(ctx, &mut self.t);
         let ready = ctx.account.as_ref().is_some_and(|a| if self.online { a.online_allowed() } else { a.signed_in() && !a.busy() });
         if self.manage {
-            if ctx.account.as_ref().is_some_and(|a| !a.signed_in() && !a.busy()) {
-                return Transition::Cut(Box::new(super::home::HomeScreen::new()));
+            let signed_in = ctx.account.as_ref().is_some_and(|a| a.signed_in());
+            if !signed_in && ctx.account.as_ref().is_some_and(|a| !a.busy()) {
+                if self.was_in { return Transition::Pop; }
+                // Nobody signed in: this is the page to sign in on.
+                self.manage = false;
             }
+            self.was_in |= signed_in;
             return Transition::None;
         }
         if ready {
-            return self.next.take().map(|next| if self.mandatory { Transition::Cut(next) } else { Transition::Replace(next) }).unwrap_or(Transition::Pop);
+            return self.next.take().map(Transition::Replace).unwrap_or(Transition::Pop);
         }
         Transition::None
     }
     fn back(&mut self, ctx: &mut Ctx) -> Transition {
         if let Some(account) = ctx.account.as_mut() { account.cancel(); }
-        if self.mandatory { Transition::Quit } else { Transition::Pop }
+        Transition::Pop
     }
     fn draw(&mut self, ctx: &mut Ctx, egui: &egui::Context) -> Transition {
         let safe = ctx.viewport.safe;
@@ -52,9 +58,10 @@ impl Screen for AccountScreen {
             if hd.back.clicked() { out = self.back(ctx); }
             let body = hd.body;
             // A fixed-height card at the top: the buttons sit at its bottom edge, so a tall portrait body must not stretch it.
-            let card_h = body.height().min(360.0);
+            let card_h = body.height().min(430.0);
             let card = Rect::from_min_size(pos2(body.center().x - body.width().min(610.0) / 2.0, body.top() + 12.0), vec2(body.width().min(610.0), card_h));
             let p = ui.painter().clone();
+            widgets::panel(&p, card, 22.0);
             let signed_in = ctx.account.as_ref().is_some_and(|a| a.signed_in());
             let persona;
             let copy = if self.manage {
@@ -63,11 +70,11 @@ impl Screen for AccountScreen {
                 persona = format!("Signed in as {name}. {} Sign out to choose another persona. Signing out ends any online game.", if allowed { "Online play is approved." } else { "Ask My Signet before playing online." });
                 persona.as_str()
             } else if self.online && signed_in {
-                "Other players will know your My Signet persona plays Cluster Flock. My Signet approves online play. For a dependant persona, your guardian answers on their phone. You can still play solo while waiting."
+                "Other players will know your My Signet persona plays Cluster Flock. My Signet approves online play. For a dependant persona, your guardian answers on their phone. You can still play solo and nearby while waiting."
             } else {
-                "Playing with friends needs a My Signet login (solo and practice never do). Choose your persona in My Signet and approve the sign-in, then return here. Your persona's secret key stays in My Signet."
+                "Only online play needs a My Signet sign-in. Solo, Bluetooth and same Wi-Fi games never do. Choose your persona in My Signet and approve the sign-in, then return here. Your persona's secret key stays in My Signet."
             };
-            let g = p.layout(copy.into(), theme::ui_medium(17.0), theme::TEXT, card.width() - 32.0);
+            let g = p.layout(copy.into(), theme::ui_medium(16.0), theme::TEXT, card.width() - 32.0);
             p.galley(card.min + vec2(16.0, 14.0), g.clone(), theme::TEXT);
             let message = ctx.account.as_ref().map(|a| a.message.as_str()).unwrap_or("");
             let status = p.layout(message.into(), theme::ui_medium(14.0), theme::SAND, card.width() - 32.0);
@@ -75,34 +82,48 @@ impl Screen for AccountScreen {
             let busy = ctx.account.as_ref().is_some_and(|a| a.busy());
             let link_ready = ctx.account.as_ref().is_some_and(|a| a.link_ready);
             let label = if busy && link_ready { "Open My Signet" } else if busy { "Connecting…" } else if self.online && signed_in { "Ask My Signet" } else { "Sign in with My Signet" };
-            let rect = Rect::from_center_size(pos2(card.center().x, card.bottom() - 66.0), vec2(card.width().min(340.0), 44.0));
+            let rect = Rect::from_center_size(pos2(card.center().x, card.bottom() - 130.0), vec2((card.width() - 32.0).min(340.0), 46.0));
             if widgets::button(ui, rect, "signet-action", &Btn::primary(label).enabled(!busy || link_ready)).clicked() {
                 if let Some(account) = ctx.account.as_mut() {
                     if busy { account.reopen(); } else if self.online && signed_in { account.ask_online(); } else { account.sign_in(); }
                 }
             }
             if busy {
-                let cancel = Rect::from_center_size(pos2(card.center().x, card.bottom() - 20.0), vec2(140.0, 32.0));
+                let cancel = Rect::from_center_size(pos2(card.center().x, card.bottom() - 84.0), vec2(140.0, 32.0));
                 if widgets::button(ui, cancel, "signet-cancel", &Btn::new("Cancel")).clicked() {
                     if let Some(account) = ctx.account.as_mut() { account.cancel(); }
                 }
             } else if self.manage {
-                let rect = Rect::from_center_size(pos2(card.center().x, card.bottom() - 20.0), vec2(220.0, 32.0));
+                let rect = Rect::from_center_size(pos2(card.center().x, card.bottom() - 74.0), vec2(220.0, 32.0));
                 let label = if self.confirm_signout { "Confirm sign out" } else { "Sign out" };
                 if widgets::button(ui, rect, "signet-signout", &Btn::new(label)).clicked() {
                     if self.confirm_signout {
                         if let Some(account) = ctx.account.as_mut() { account.sign_out(); }
                     } else { self.confirm_signout = true; }
                 }
-            } else if self.online {
-                p.text(pos2(card.center().x, card.bottom() - 20.0), Align2::CENTER_CENTER, "Back returns to solo play", theme::ui_medium(12.0), theme::TEXT_DIM);
+            }
+            // On the way into online play: the way on without it, whatever My Signet is doing.
+            if !self.manage {
+                let label = if signed_in { "Play nearby instead" } else { "Play nearby without signing in" };
+                let rect = Rect::from_center_size(pos2(card.center().x, card.bottom() - 37.0), vec2((card.width() - 32.0).min(340.0), 46.0));
+                if widgets::button(ui, rect, "signet-nearby", &Btn::new(label).size(17.0)).clicked() {
+                    feedback::select(ctx);
+                    if let Some(account) = ctx.account.as_mut().filter(|a| a.busy()) { account.cancel(); }
+                    out = Transition::Replace(Box::new(super::nearby::NearbyScreen::new()));
+                }
             }
         });
         out
     }
 }
 
-/// A tap to host or invite keeps its editor underneath while approval is requested.
+/// Signed out, or not approved for online play: a guest in nearby games.
+pub fn is_guest(ctx: &Ctx) -> bool {
+    ctx.account.as_ref().is_some_and(|a| !a.online_allowed())
+}
+
+/// A tap to host online, join by code or join a Keep keeps its screen underneath while approval is
+/// requested.
 pub fn gate(ctx: &Ctx) -> Option<Transition> {
     ctx.account.as_ref().filter(|a| !a.online_allowed())
         .map(|_| Transition::Push(Box::new(AccountScreen::online(None))))

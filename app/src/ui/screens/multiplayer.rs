@@ -1,14 +1,16 @@
 //! "Play with friends": Host, Join with code, Nearby and Bluetooth, and below
 //! them Paste invite (join a Keep from a link on the clipboard) and My Keeps
-//! (the Keeps joined before). Gated by
-//! My Signet's online approval (the engine wraps a push to it in the approval
-//! screen, see `engine::ONLINE_SCREENS`). Expose it as `MultiplayerScreen::new()`.
+//! (the Keeps joined before). The menu, Nearby and Bluetooth need no sign-in;
+//! hosting online, joining with a code and Keeps ask for My Signet's approval on
+//! the way in (`account::gate`, `Screen::needs_online`). Someone who may not play
+//! online sees the ways that need nothing first, and the name others will see.
 
 use super::bluetooth::BluetoothScreen;
 use super::join::JoinScreen;
 use super::keeps::KeepsScreen;
 use super::lobby::LobbyScreen;
 use super::nearby::NearbyScreen;
+use super::name_pad::NamePad;
 use super::online_common;
 use super::online_flow;
 use super::{common, Ctx, Screen, Transition};
@@ -29,9 +31,18 @@ enum Way {
 }
 
 impl Way {
+    /// The card's widget name, whatever order the cards are in.
+    fn salt(self) -> &'static str {
+        match self {
+            Way::Host => "mp-0",
+            Way::Join => "mp-1",
+            Way::Nearby => "mp-2",
+            Way::Bluetooth => "mp-3",
+        }
+    }
     fn title(self) -> &'static str {
         match self {
-            Way::Host => "Host a game",
+            Way::Host => "Host online",
             Way::Join => "Join with code",
             Way::Nearby => "Nearby",
             Way::Bluetooth => "Bluetooth",
@@ -41,16 +52,17 @@ impl Way {
         match self {
             Way::Host => "Open a room, share the code, fill empty seats with bots.",
             Way::Join => "Type a friend's six-letter room code.",
-            Way::Nearby => "Find games on the same Wi-Fi. No code needed.",
+            Way::Nearby => "Host or join a game on the same Wi-Fi. No code needed.",
             Way::Bluetooth => "Phones close by, no Wi-Fi or internet. The host lets you in.",
         }
     }
-    fn foot(self) -> &'static str {
-        match self {
-            Way::Host => "Up to 6 flockers",
-            Way::Join => "Online",
-            Way::Nearby => "Same Wi-Fi",
-            Way::Bluetooth => "Close by",
+    fn foot(self, guest: bool) -> &'static str {
+        match (self, guest) {
+            (Way::Host | Way::Join, true) => "Online \u{b7} needs My Signet",
+            (Way::Host, false) => "Up to 6 flockers",
+            (Way::Join, false) => "Online",
+            (Way::Nearby, _) => "Same Wi-Fi \u{b7} no sign-in needed",
+            (Way::Bluetooth, _) => "Close by \u{b7} no sign-in needed",
         }
     }
 }
@@ -61,6 +73,9 @@ pub struct MultiplayerScreen {
     join: Option<JoinTarget>,
     /// Screenshots: show the Bluetooth card whatever the radio says.
     force_bluetooth: bool,
+    /// Screenshots: as a player who is not signed in sees it.
+    force_guest: bool,
+    pad: Option<NamePad>,
 }
 
 impl Default for MultiplayerScreen {
@@ -71,7 +86,7 @@ impl Default for MultiplayerScreen {
 
 impl MultiplayerScreen {
     pub fn new() -> MultiplayerScreen {
-        MultiplayerScreen { t: 0.0, join: None, force_bluetooth: false }
+        MultiplayerScreen { t: 0.0, join: None, force_bluetooth: false, force_guest: false, pad: None }
     }
 
     /// The menu with the join screen for `target` straight on top (a join
@@ -85,12 +100,19 @@ impl MultiplayerScreen {
         MultiplayerScreen { force_bluetooth: true, ..MultiplayerScreen::new() }
     }
 
-    fn ways(&self) -> Vec<Way> {
-        let mut v = vec![Way::Host, Way::Join, Way::Nearby];
+    /// [`Self::sample`] for a player who is not signed in (screenshots).
+    pub fn guest_sample() -> MultiplayerScreen {
+        MultiplayerScreen { force_guest: true, ..MultiplayerScreen::sample() }
+    }
+
+    /// The ways in, those open to this player first.
+    fn ways(&self, guest: bool) -> Vec<Way> {
+        let mut near = vec![Way::Nearby];
         if self.force_bluetooth || online_flow::radio().state() != BleState::Unsupported {
-            v.push(Way::Bluetooth);
+            near.push(Way::Bluetooth);
         }
-        v
+        let online = vec![Way::Host, Way::Join];
+        if guest { [near, online].concat() } else { [online, near].concat() }
     }
 }
 
@@ -120,6 +142,9 @@ impl Screen for MultiplayerScreen {
 
     fn back(&mut self, ctx: &mut Ctx) -> Transition {
         feedback::back(ctx);
+        if self.pad.take().is_some() {
+            return Transition::None;
+        }
         Transition::Pop
     }
 
@@ -127,12 +152,21 @@ impl Screen for MultiplayerScreen {
         let safe = ctx.viewport.safe;
         let (t, tm) = (self.t, ctx.time as f32);
         let mut out = Transition::None;
-        let ways = self.ways();
+        let guest = self.force_guest || super::account::is_guest(ctx);
+        let ways = self.ways(guest);
+        let mut pad = self.pad.take();
+        let pad_open = pad.is_some();
+        let mut rename = false;
         let mut chosen: Option<Way> = None;
         let mut account = false;
         let (mut paste, mut my_keeps) = (false, false);
-        let name = ctx.profile.name.clone();
-        let signed_in = ctx.account.is_some();
+        let name = ctx.profile.play_name().to_string();
+        let account_label = match ctx.account.as_ref() {
+            Some(a) if a.online_allowed() => Some("My Signet account"),
+            Some(a) if a.signed_in() => Some("My Signet"),
+            Some(_) => Some("Sign in"),
+            None => self.force_guest.then_some("Sign in"),
+        };
         common::page(ctx.viewport.screen, tm, ui, 0.18, |ui, _| {
             let hd = widgets::header(ui, safe, "Play with friends", widgets::enter(t, 0));
             if hd.back.clicked() {
@@ -152,7 +186,7 @@ impl Screen for MultiplayerScreen {
             for (i, way) in ways.iter().enumerate() {
                 let rect = Rect::from_min_size(pos2(body.left(), y0 + i as f32 * (card_h + gap)), vec2(body.width(), card_h));
                 let e = widgets::enter(t, i + 1);
-                let clicked = widgets::staged(ui, e, vec2(0.0, 40.0), |ui, off| card(ui, rect.translate(off), &format!("mp-{i}"), *way, i == 0, tm + i as f32));
+                let clicked = widgets::staged(ui, e, vec2(0.0, 40.0), |ui, off| card(ui, rect.translate(off), *way, guest, i == 0, tm + i as f32));
                 if clicked {
                     feedback::select(ctx);
                     chosen = Some(*way);
@@ -172,12 +206,29 @@ impl Screen for MultiplayerScreen {
             // ── who is playing ──
             let fy = body.bottom() - foot_h;
             let p = ui.painter().clone();
+            if guest {
+                let r = Rect::from_min_size(pos2(body.left(), fy), vec2(body.width() - 104.0 - S2, foot_h));
+                rename = online_common::name_row(ui, r, "mp-name", &name);
+            } else {
             let line = format!("Playing as {name}");
             widgets::pill(&p, pos2(body.left() + 12.0 + 4.0 + p.layout_no_wrap(line.clone(), theme::ui_bold(12.5), Color32::WHITE).size().x / 2.0 + 8.0, fy + foot_h / 2.0), &line, rgba(0x14, 0x1E, 0x46, 0.85), theme::TEXT, 12.5);
-            if signed_in && widgets::button(ui, Rect::from_min_size(pos2(body.right() - 168.0, fy + 4.0), vec2(168.0, 36.0)), "mp-account", &Btn::ghost("My Signet account").size(13.5)).clicked() {
-                account = true;
             }
+            if let Some(label) = account_label {
+                let w = if guest { 104.0 } else { 168.0 };
+                if widgets::button(ui, Rect::from_min_size(pos2(body.right() - w, fy + 4.0), vec2(w, 36.0)), "mp-account", &Btn::ghost(label).size(13.5)).clicked() {
+                    account = true;
+                }
+            }
+            online_common::run_name_pad(&mut pad, ctx, ui);
         });
+        self.pad = pad;
+        if pad_open {
+            return Transition::None;
+        }
+        if rename {
+            feedback::tap(ctx);
+            self.pad = Some(NamePad::new(&ctx.profile.name));
+        }
         if account {
             feedback::select(ctx);
             return Transition::Push(Box::new(super::account::AccountScreen::manage()));
@@ -220,7 +271,8 @@ fn paste_invite(ctx: &mut Ctx) -> Transition {
 }
 
 /// A card in the menu: icon medallion, title, one line of help, a footnote.
-fn card(ui: &mut egui::Ui, rect: Rect, salt: &str, way: Way, hero: bool, tm: f32) -> bool {
+fn card(ui: &mut egui::Ui, rect: Rect, way: Way, guest: bool, hero: bool, tm: f32) -> bool {
+    let salt = way.salt();
     let id = egui::Id::new(("flock-mp-card", salt));
     #[cfg(test)]
     widgets::BUTTON_RECTS.with(|v| {
@@ -256,14 +308,17 @@ fn card(ui: &mut egui::Ui, rect: Rect, salt: &str, way: Way, hero: bool, tm: f32
     let sub_col = if hero { Color32::from_rgb(0x4A, 0x1A, 0x08) } else { theme::TEXT };
     let g = p.layout(way.blurb().to_string(), theme::ui_medium(12.5), sub_col, w);
     p.galley(pos2(tx, rect.top() + rect.height() * 0.46), g.clone(), sub_col);
-    p.text(pos2(tx, rect.bottom() - 17.0), Align2::LEFT_CENTER, way.foot(), theme::ui_bold(10.5), if hero { Color32::from_rgb(0x4A, 0x1A, 0x08) } else { theme::SAND });
+    p.text(pos2(tx, rect.bottom() - 17.0), Align2::LEFT_CENTER, way.foot(guest), theme::ui_bold(10.5), if hero { Color32::from_rgb(0x4A, 0x1A, 0x08) } else { theme::SAND });
     resp.clicked()
 }
 
-/// Open the screen behind a card. Hosting opens the room first.
+/// Open the screen behind a card. Hosting opens the room first. The two online
+/// ways ask for My Signet's approval; the two nearby ones need nothing.
 fn open(ctx: &mut Ctx, way: Way) -> Transition {
-    if let Some(gate) = super::account::gate(ctx) {
-        return gate;
+    if matches!(way, Way::Host | Way::Join) {
+        if let Some(gate) = super::account::gate(ctx) {
+            return gate;
+        }
     }
     match way {
         Way::Host => match online_flow::open_host(ctx) {

@@ -35,6 +35,8 @@ pub struct SeatRow {
     pub bot: bool,
     pub host: bool,
     pub path: SeatPath,
+    /// A person with no verified persona: a guest, known by the name they typed.
+    pub guest: bool,
 }
 
 /// A Bluetooth joiner waiting for Accept.
@@ -43,7 +45,7 @@ pub struct PendingRow {
     pub peer: PeerKey,
     /// The name it typed (self-chosen).
     pub name: String,
-    /// Its verified My Signet persona (`npub1...`).
+    /// Its verified My Signet persona (`npub1...`); `None` for a guest.
     pub persona: Option<String>,
 }
 
@@ -52,6 +54,8 @@ pub struct PendingRow {
 pub struct Snap {
     pub is_host: bool,
     pub joined_by: JoinedBy,
+    /// Hosting for people close by only: no code, no sharing.
+    pub nearby_only: bool,
     pub seats: Vec<SeatRow>,
     pub my_seat: Option<u8>,
     pub pending: Vec<PendingRow>,
@@ -85,11 +89,12 @@ impl Snap {
 fn snap_of(s: &online::OnlineSession) -> Snap {
     let lobby = s.lobby();
     let seats = lobby
-        .map(|l| l.seats.iter().map(|x| SeatRow { id: x.id, name: x.name.clone(), colour: x.colour, hat: x.hat, ready: x.ready, bot: x.bot, host: x.host, path: x.path }).collect())
+        .map(|l| l.seats.iter().map(|x| SeatRow { id: x.id, name: x.name.clone(), colour: x.colour, hat: x.hat, ready: x.ready, bot: x.bot, host: x.host, path: x.path, guest: !x.bot && x.persona.is_none() && s.joined_by() != JoinedBy::Offline }).collect())
         .unwrap_or_default();
     Snap {
         is_host: s.is_host(),
         joined_by: s.joined_by(),
+        nearby_only: s.nearby_only(),
         seats,
         my_seat: s.my_seat(),
         pending: s.pending_joiners().into_iter().map(|p| PendingRow { peer: p.peer, name: p.name, persona: p.persona }).collect(),
@@ -115,6 +120,8 @@ pub struct LobbyScreen {
     t: f32,
     /// Staged for screenshots: drawn instead of the session's lobby.
     sample: Option<Snap>,
+    /// Screenshots: as a player who is not signed in sees it.
+    force_guest: bool,
     /// Seconds since the last Copy / Share tap (the button says "Copied").
     copied: f32,
     copied_link: bool,
@@ -142,6 +149,7 @@ impl LobbyScreen {
         LobbyScreen {
             t: 0.0,
             sample: None,
+            force_guest: false,
             copied: 99.0,
             copied_link: false,
             had_session: false,
@@ -166,10 +174,11 @@ impl LobbyScreen {
     /// The host's view: four people (one over Bluetooth), a bot, a Bluetooth
     /// joiner waiting for Accept (screenshots).
     pub fn host_sample() -> LobbyScreen {
-        let seat = |id: u8, name: &str, colour: u8, ready: bool, bot: bool, host: bool, path: SeatPath| SeatRow { id, name: name.into(), colour, hat: flock_render::HAT_DEFAULT, ready, bot, host, path };
+        let seat = |id: u8, name: &str, colour: u8, ready: bool, bot: bool, host: bool, path: SeatPath| SeatRow { id, name: name.into(), colour, hat: flock_render::HAT_DEFAULT, ready, bot, host, path, guest: false };
         LobbyScreen::staged(Snap {
             is_host: true,
             joined_by: JoinedBy::Host,
+            nearby_only: false,
             seats: vec![
                 seat(0, "Ann", 0, false, false, true, SeatPath::Local),
                 seat(1, "Mo", 1, true, false, false, SeatPath::Network),
@@ -203,6 +212,39 @@ impl LobbyScreen {
         s.code = None;
         s.rtt = Some(64);
         s.host_persona = Some("npub1zf2kq9ynl4c7xd0h8rgw3s6vta5e2mj9u4pcxk8wh7qa3d5ntl0gsr6yv2e".into());
+        LobbyScreen::staged(s)
+    }
+
+    /// A nearby-only room hosted without signing in, a joiner who is not signed in
+    /// waiting for Accept (screenshots).
+    pub fn nearby_guest_host_sample() -> LobbyScreen {
+        let mut s = LobbyScreen::host_sample().sample.take().expect("staged");
+        s.nearby_only = true;
+        s.code = None;
+        s.code_ready = false;
+        s.status.relays = (0, 0);
+        for i in [0, 2, 3] {
+            s.seats[i].guest = true;
+        }
+        s.pending[0].persona = None;
+        LobbyScreen { force_guest: true, ..LobbyScreen::staged(s) }
+    }
+
+    /// The same room hosted by a signed-in player (screenshots).
+    pub fn nearby_host_sample() -> LobbyScreen {
+        let mut s = LobbyScreen::nearby_guest_host_sample().sample.take().expect("staged");
+        s.seats[0].guest = false;
+        s.pending.clear();
+        LobbyScreen::staged(s)
+    }
+
+    /// A joiner's view of a room whose host is not signed in (screenshots).
+    pub fn nearby_guest_sample() -> LobbyScreen {
+        let mut s = LobbyScreen::guest_sample().sample.take().expect("staged");
+        s.joined_by = JoinedBy::Nearby;
+        s.host_persona = None;
+        s.seats[0].guest = true;
+        s.seats[1].guest = true;
         LobbyScreen::staged(s)
     }
 
@@ -281,6 +323,9 @@ fn bt_line(door: &BtStatus, radio: BleState, want: bool, err: Option<&str>) -> O
     }
 }
 
+/// Height of the room card in a nearby-only room.
+const NEARBY_CARD: f32 = 98.0;
+
 /// Extra height of the host's room card for the "Share invite" row.
 const SHARE_ROW: f32 = 36.0 + S2;
 
@@ -314,6 +359,11 @@ enum Act {
 impl Screen for LobbyScreen {
     fn name(&self) -> &'static str {
         "lobby"
+    }
+
+    /// As the room in the app's slot does.
+    fn needs_online(&self) -> bool {
+        self.sample.is_none() && online::with(|s| s.needs_approval()).unwrap_or(false)
     }
 
     fn on_background(&mut self, _ctx: &mut Ctx) {
@@ -385,6 +435,7 @@ impl Screen for LobbyScreen {
         let my_colour = snap.me().map(|m| m.colour);
         let my_hat = snap.me().map_or(ctx.profile.hat, |m| m.hat);
         let skill = self.bot_skill;
+        let guest = self.force_guest || super::account::is_guest(ctx);
         let title = if snap.is_host {
             "Your room".to_string()
         } else if snap.joined_by == JoinedBy::Keep {
@@ -445,7 +496,7 @@ impl Screen for LobbyScreen {
                 }
                 let (persona_text, persona_col) = match &j.persona {
                     Some(n) => (format!("Verified My Signet persona {}", online_common::short_npub(n)), theme::MINT),
-                    None => ("No verified My Signet persona".to_string(), Color32::from_rgb(0xFF, 0x8A, 0x7A)),
+                    None => ("Not signed in. This is the name they typed.".to_string(), theme::TEXT_DIM),
                 };
                 let g = p.layout(persona_text, theme::ui_medium(12.0), persona_col, card.width() - 32.0);
                 p.galley(pos2(card.left() + 16.0, card.top() + 42.0), g, persona_col);
@@ -454,7 +505,7 @@ impl Screen for LobbyScreen {
                 if widgets::button(ui, Rect::from_min_size(pos2(card.left() + 16.0, by), vec2(bw, 36.0)), "lobby-decline", &Btn::new("Decline").size(15.0)).clicked() {
                     acts.push(Act::Decline(j.peer));
                 }
-                if widgets::button(ui, Rect::from_min_size(pos2(card.left() + 16.0 + bw + S2, by), vec2(bw, 36.0)), "lobby-accept", &Btn::primary("Accept").enabled(j.persona.is_some()).size(15.0)).clicked() {
+                if widgets::button(ui, Rect::from_min_size(pos2(card.left() + 16.0 + bw + S2, by), vec2(bw, 36.0)), "lobby-accept", &Btn::primary("Accept").size(15.0)).clicked() {
                     acts.push(Act::Accept(j.peer));
                 }
                 top += h + S3;
@@ -463,7 +514,7 @@ impl Screen for LobbyScreen {
             // ── the scrolling middle ──
             let area = Rect::from_min_max(pos2(body.left(), top), pos2(body.right(), bar.top() - S3));
             let invite_link = snap.invite_link().filter(|_| !snap.is_host);
-            let room_h = if snap.is_host { 122.0 + SHARE_ROW } else if invite_link.is_some() { 90.0 + KEEP_INVITE_ROW } else { 90.0 };
+            let room_h = if snap.nearby_only { NEARBY_CARD } else if snap.is_host { 122.0 + SHARE_ROW } else if invite_link.is_some() { 90.0 + KEEP_INVITE_ROW } else { 90.0 };
             let badges_h = if snap.is_host { 26.0 + 8.0 } else { 0.0 };
             let bt_h = if bt.is_some() { 42.0 + 8.0 } else { 0.0 };
             let seat_h = 44.0;
@@ -483,7 +534,19 @@ impl Screen for LobbyScreen {
                 // ── the room card ──
                 let card = Rect::from_min_size(pos2(c.left(), y), vec2(c.width(), room_h));
                 widgets::panel(&p, card, 22.0);
-                if snap.is_host {
+                if snap.nearby_only {
+                    p.text(pos2(card.left() + 18.0, card.top() + 18.0), Align2::LEFT_CENTER, "NEARBY GAME", theme::ui_bold(11.0), theme::TEXT_DIM);
+                    let (msg, col) = match &snap.status.failure {
+                        Some(f) => (format!("Couldn't open the room: {f}"), Color32::from_rgb(0xFF, 0x8A, 0x7A)),
+                        None if snap.status.ready => ("Open to friends close by".to_string(), theme::GOLD),
+                        None => ("Opening the room\u{2026}".to_string(), theme::SAND),
+                    };
+                    let size = art::fit_size(&p, &msg, theme::title, 23.0, card.width() - 36.0);
+                    p.text(pos2(card.center().x, card.top() + 42.0), Align2::CENTER_CENTER, msg, theme::title(size), col);
+                    p.text(pos2(card.center().x, card.top() + 66.0), Align2::CENTER_CENTER, "Anyone on this Wi-Fi can join under Nearby.", theme::ui_medium(12.5), theme::TEXT);
+                    let line = if guest { "Nearby only. Sign in to play online." } else { "Nearby only. For online play, use Host online." };
+                    p.text(pos2(card.center().x, card.top() + 85.0), Align2::CENTER_CENTER, line, theme::ui_medium(12.0), theme::TEXT_DIM);
+                } else if snap.is_host {
                     p.text(pos2(card.left() + 18.0, card.top() + 18.0), Align2::LEFT_CENTER, "ROOM CODE", theme::ui_bold(11.0), theme::TEXT_DIM);
                     match (&snap.code, snap.code_ready) {
                         (Some(code), true) => {
@@ -526,7 +589,8 @@ impl Screen for LobbyScreen {
                     online_common::door_badge(&p, pos2(card.right() - 114.0, card.top() + 12.0), door, DoorState::On, tm);
                     let (persona, col) = match &snap.host_persona {
                         Some(n) => (format!("Host verified: {}", online_common::short_npub(n)), theme::MINT),
-                        None => ("Waiting for the host\u{2026}".to_string(), theme::TEXT_DIM),
+                        None if snap.connecting => ("Waiting for the host\u{2026}".to_string(), theme::TEXT_DIM),
+                        None => ("Host not signed in".to_string(), theme::TEXT_DIM),
                     };
                     p.text(pos2(card.left() + 18.0, card.top() + 90.0 - 24.0), Align2::LEFT_CENTER, persona, theme::ui_medium(12.0), col);
                     if let Some(rtt) = snap.rtt {
@@ -562,7 +626,7 @@ impl Screen for LobbyScreen {
                     };
                     let mut x = c.left();
                     for (d, s) in [(Door::Online, online_state), (Door::Nearby, nearby_state), (Door::Bluetooth, bt_state)] {
-                        if d == Door::Bluetooth && bt.is_none() {
+                        if (d == Door::Bluetooth && bt.is_none()) || (d == Door::Online && snap.nearby_only) {
                             continue;
                         }
                         let r = online_common::door_badge(&p, pos2(x, y), d, s, tm);
@@ -645,7 +709,12 @@ impl Screen for LobbyScreen {
                                 sub.push("Bot".into());
                             }
                             sub.push(online_common::colour_name(s.colour).to_string());
-                            q.text(pos2(r.left() + 58.0, r.center().y + 9.0), Align2::LEFT_CENTER, sub.join(" \u{b7} "), theme::ui_medium(11.0), theme::TEXT_DIM);
+                            if s.guest {
+                                sub.push("not signed in".into());
+                            }
+                            let sub = sub.join(" \u{b7} ");
+                            let size = art::fit_size(&q, &sub, theme::ui_medium, 11.0, name_w.max(40.0));
+                            q.text(pos2(r.left() + 58.0, r.center().y + 9.0), Align2::LEFT_CENTER, sub, theme::ui_medium(size), theme::TEXT_DIM);
                             // right side, right to left
                             let mut x = right;
                             if removable {

@@ -418,4 +418,320 @@ mod flow {
         assert_eq!(b.s().host_persona(), Some(host_persona.as_str()));
         assert!(a.s().pending_joiners().is_empty());
     }
+
+    // ─── without a sign-in ──────────────────────────────────────────────────
+
+    impl Phone {
+        /// A phone whose player never signed in, with the account page a real install has.
+        fn signed_out(name: &'static str, first: Box<dyn Screen>) -> Phone {
+            let mut p = Phone::new(name, first);
+            let _ = std::fs::remove_dir_all(&p.e.svc.data_dir);
+            p.e.svc.account = Some(crate::account::Account::open(&p.e.svc.data_dir));
+            p.e.svc.profile.set_typed_name(name);
+            p
+        }
+
+        fn buttons(&mut self) -> Vec<String> {
+            widgets::BUTTON_RECTS.with(|v| *v.borrow_mut() = Some(Vec::new()));
+            self.frame();
+            widgets::BUTTON_RECTS.with(|v| v.borrow_mut().take()).unwrap().into_iter().map(|(s, ..)| s).collect()
+        }
+    }
+
+    /// The room `s` hosts, as Nearby lists it on this machine.
+    fn listed(s: &OnlineSession) -> LanRoom {
+        let link = s.link.as_ref().expect("hosting");
+        let until = Instant::now() + Duration::from_secs(10);
+        let port = loop {
+            if let Some(a) = link.with_lan(|q| q.local_addr()) {
+                break a.port();
+            }
+            assert!(Instant::now() < until, "the room never opened");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        LanRoom {
+            name: "A room".into(),
+            code: "KWTQPM".into(),
+            player_count: 1,
+            max_players: 6,
+            addr: (std::net::Ipv4Addr::LOCALHOST, port).into(),
+            token: link.with_lan(|q| q.handle().expect("handle").lan_token()),
+        }
+    }
+
+    /// The nearby-only room the app opens, off this machine's real network.
+    fn quiet_nearby_seam(tag: &'static str) {
+        seam::SEAM.with(|s| {
+            s.borrow_mut().host_nearby = Some(Box::new(move || {
+                let mut net = quiet_net(tag);
+                net = net.lan_only();
+                let id = crate::account::identity_for_nearby(&net.data_dir)?;
+                let quic = net::host_room(&net, &id, "Ann's flock");
+                Ok(OnlineSession::network_host_nearby(net, id, quic, "Ann", 0, HostConfig::new(5)))
+            }));
+        });
+    }
+
+    #[test]
+    fn a_fresh_signed_out_install_reaches_home_and_plays_solo() {
+        let _slot = slot_lock();
+        let mut a = Phone::signed_out("fresh", Box::new(crate::ui::screens::splash::SplashScreen::new()));
+        for _ in 0..600 {
+            a.frame();
+            assert!(["splash", "home"].contains(&a.top()), "{:?}", a.names());
+        }
+        assert_eq!(a.names(), ["home"]);
+        a.click("home-solo");
+        a.settle();
+        assert_eq!(a.names(), ["home", "run"]);
+    }
+
+    /// Both ends signed out, from the menu to the match: no sign-in screen, no
+    /// code, nothing to share, and no name that looks checked.
+    #[test]
+    fn signed_out_players_host_join_and_play_nearby() {
+        let _slot = slot_lock();
+        quiet_nearby_seam("guest-host");
+        let mut a = Phone::signed_out("Ann", Box::new(MultiplayerScreen::new()));
+        a.settle();
+        a.click("mp-2"); // Nearby
+        a.settle();
+        assert_eq!(a.names(), ["multiplayer", "nearby"]);
+        a.click("nearby-host");
+        a.settle();
+        assert_eq!(a.names(), ["multiplayer", "lobby"]);
+        assert!(a.s().nearby_only() && !a.s().needs_approval());
+        assert_eq!(a.s().code(), None);
+        for gone in ["lobby-copy", "lobby-link", "lobby-share"] {
+            assert!(!a.buttons().iter().any(|b| b == gone), "{gone}");
+        }
+
+        let room = listed(a.s());
+        let mut b = Phone::signed_out("Bo", Box::new(MultiplayerScreen::new()));
+        b.e.router.apply(crate::ui::screens::Transition::Push(Box::new(crate::ui::screens::nearby::NearbyScreen::listing(vec![room]))));
+        b.settle();
+        b.click("nearby-join-0");
+        assert!(run_until(&mut a, &mut b, 20, |a, b| b.top() == "lobby" && a.s().lobby().is_some_and(|l| l.seats.len() == 2)), "{:?} {:?}", b.names(), b.toast());
+        assert_eq!(b.names(), ["multiplayer", "lobby"]);
+        assert_eq!(b.s().joined_by(), JoinedBy::Nearby);
+        assert_eq!(b.s().host_persona(), None);
+        let seats = b.s().lobby().unwrap().seats.clone();
+        assert!(seats.iter().any(|s| s.name == "Bo"));
+        assert!(seats.iter().all(|s| s.persona.is_none()));
+
+        both_settle(&mut a, &mut b);
+        a.click("lobby-start");
+        assert!(run_until(&mut a, &mut b, 20, |a, b| running(a) && running(b)), "{:?} / {:?}", a.names(), b.names());
+    }
+
+    /// A signed-in host's online room lets a guest in over the LAN, who sees
+    /// the host's persona.
+    #[test]
+    fn a_signed_out_player_joins_a_signed_in_host_nearby() {
+        let _slot = slot_lock();
+        let host_id = net::test_identity();
+        let net_h = quiet_net("in-host");
+        let quic = net::host_room(&net_h, &host_id, "Ann's flock");
+        let mut a = Phone::new("Ann-in", Box::new(LobbyScreen::new()));
+        a.stash = Some(OnlineSession::network_host(net_h, host_id.clone(), quic, "Ann", 0, HostConfig::new(3)));
+        let room = listed(a.s());
+        let mut b = Phone::signed_out("Bob", Box::new(crate::ui::screens::nearby::NearbyScreen::listing(vec![room])));
+        b.settle();
+        b.click("nearby-join-0");
+        assert!(run_until(&mut a, &mut b, 20, |a, b| b.top() == "lobby" && a.s().lobby().is_some_and(|l| l.seats.len() == 2)), "{:?} {:?}", b.names(), b.toast());
+        let (_, persona) = net::own_persona(&host_id).unwrap();
+        assert_eq!(b.s().host_persona(), Some(persona.as_str()));
+        let seats = a.s().lobby().unwrap().seats.clone();
+        assert_eq!(seats.iter().find(|s| s.host).unwrap().persona.as_deref(), Some(persona.as_str()));
+        assert_eq!(seats.iter().find(|s| !s.host).unwrap().persona, None);
+    }
+
+    /// Bluetooth with neither player signed in, through the screens: the room is
+    /// nearby-only, and Accept is still needed.
+    #[test]
+    fn signed_out_players_play_over_bluetooth_after_accept() {
+        let _slot = slot_lock();
+        quiet_nearby_seam("guest-bt-host");
+        let air = FakeAir::new();
+        let host_radio: Arc<dyn Ble> = Arc::new(FakeBle::new(air.clone()));
+        let join_radio: Arc<dyn Ble> = Arc::new(FakeBle::new(air));
+        seam::SEAM.with(|s| s.borrow_mut().radio = Some(host_radio.clone()));
+        let mut a = Phone::signed_out("AnnBt", Box::new(BluetoothScreen::host_tab()));
+        a.settle();
+        a.click("bt-host");
+        a.settle();
+        assert_eq!(a.names(), ["lobby"]);
+        assert!(a.s().nearby_only());
+        assert!(matches!(a.s().bluetooth(), BtStatus::On { .. }), "{:?}", a.s().bluetooth());
+
+        // From here on the seam's radio is the joiner's; the host's door is open already.
+        seam::SEAM.with(|s| s.borrow_mut().radio = Some(join_radio.clone()));
+        let mut b = Phone::signed_out("BoBt", Box::new(BluetoothScreen::new()));
+        assert!(run_until(&mut a, &mut b, 10, |_, _| join_radio.seen().len() == 1));
+        both_settle(&mut a, &mut b);
+        b.click("bt-join-0");
+        assert!(run_until(&mut a, &mut b, 20, |a, _| !a.s().pending_joiners().is_empty()), "{:?} {:?}", b.names(), b.toast());
+        let p = a.s().pending_joiners()[0].clone();
+        assert_eq!((p.name.as_str(), p.persona), ("BoBt", None));
+        both_settle(&mut a, &mut b);
+        assert_eq!(b.top(), "join", "not in before Accept");
+        a.click("lobby-accept");
+        assert!(run_until(&mut a, &mut b, 20, |a, b| b.top() == "lobby" && a.s().lobby().is_some_and(|l| l.seats.len() == 2)), "{:?} {:?}", b.names(), b.toast());
+        assert_eq!(b.s().host_persona(), None);
+    }
+
+    /// Every way online asks for the sign-in, opens nothing, and offers nearby
+    /// play instead.
+    #[test]
+    fn every_online_way_in_asks_a_signed_out_player_to_sign_in_and_offers_nearby() {
+        let _slot = slot_lock();
+        seam::SEAM.with(|s| {
+            let mut s = s.borrow_mut();
+            s.host = Some(Box::new(|| panic!("hosted online without a sign-in")));
+            s.join_code = Some(Box::new(|_| panic!("dialled a code without a sign-in")));
+            s.join_invite = Some(Box::new(|_, _| panic!("dialled a Keep without a sign-in")));
+        });
+        let menu = || Box::new(MultiplayerScreen::new()) as Box<dyn Screen>;
+        let nearby = || Box::new(crate::ui::screens::nearby::NearbyScreen::listing(Vec::new())) as Box<dyn Screen>;
+        let keep = format!("gameflock://keep/{}/{}", "ab".repeat(32), "cd".repeat(32));
+        type First<'a> = &'a dyn Fn() -> Box<dyn Screen>;
+        let ways: [(First, &str); 5] = [(&menu, "mp-0"), (&menu, "mp-1"), (&menu, "mp-keeps"), (&menu, "mp-paste-invite"), (&nearby, "nearby-code")];
+        for (first, salt) in ways {
+            let mut p = Phone::signed_out("gate", first());
+            p.e.svc.platform = Box::new(RecordingPlatform { clipboard: Some(keep.clone()), ..Default::default() });
+            p.settle();
+            p.click(salt);
+            p.settle();
+            assert!(["signin", "play_online"].contains(&p.top()), "{salt}: {:?}", p.names());
+            p.click("signet-nearby");
+            p.settle();
+            assert_eq!(p.top(), "nearby", "{salt}");
+            assert!(p.stash.is_none());
+        }
+        // Launch links, from Home and while a nearby screen is up.
+        for launch in ["gameflock://join#KWTQPM".to_string(), keep] {
+            for first in [Box::new(crate::ui::screens::home::HomeScreen::new()) as Box<dyn Screen>, nearby(), Box::new(BluetoothScreen::new())] {
+                let mut p = Phone::signed_out("gate-link", first);
+                let mut os = RecordingPlatform::default();
+                os.launch.push_back(launch.clone());
+                p.e.svc.platform = Box::new(os);
+                p.settle();
+                p.settle();
+                assert_eq!(p.top(), "signin", "{launch}: {:?}", p.names());
+                assert!(p.stash.is_none());
+            }
+        }
+    }
+
+    /// A room link that arrives while a nearby join is connecting is an online
+    /// join: the sign-in is asked for, and nothing is dialled.
+    #[test]
+    fn a_link_during_a_nearby_join_asks_for_the_sign_in() {
+        let _slot = slot_lock();
+        seam::SEAM.with(|s| s.borrow_mut().join_code = Some(Box::new(|_| panic!("dialled a code without a sign-in"))));
+        let mut p = Phone::signed_out("mid-link", Box::new(crate::ui::screens::settings::SettingsScreen::new()));
+        p.e.router.apply(crate::ui::screens::Transition::Push(Box::new(crate::ui::screens::join::JoinScreen::connecting(crate::ui::screens::online_common::Door::Nearby, "A room"))));
+        // A nearby join that has not got through yet.
+        let mut room = listed(&{
+            let net = quiet_net("mid-link-host");
+            let id = net::test_identity();
+            let quic = net::host_room(&net, &id, "x");
+            OnlineSession::network_host(net, id, quic, "x", 0, HostConfig::new(1))
+        });
+        room.addr = "127.0.0.1:9".parse().unwrap();
+        p.stash = Some(OnlineSession::join_nearby(&p.e.svc.data_dir, &room, "Bo", 0).unwrap());
+        p.settle();
+        assert_eq!(p.names(), ["settings", "join"]);
+        assert!(p.stash.is_some(), "still connecting");
+        crate::ui::screens::online_flow::stash_join(crate::keeps::JoinTarget::Code("KWTQPM".into()));
+        p.settle();
+        assert_eq!(p.names(), ["settings", "signin"]);
+        assert!(p.stash.is_none(), "the nearby join was left");
+    }
+
+    /// The approval ends mid-game (here: the player is signed out): an online
+    /// game is left, a nearby one goes on.
+    #[test]
+    fn losing_the_approval_ends_an_online_game_and_not_a_nearby_one() {
+        let _slot = slot_lock();
+        let room = |nearby: bool| {
+            let net = quiet_net(if nearby { "end-near" } else { "end-online" });
+            let id = net::test_identity();
+            let quic = net::host_room(&net, &id, "Ann's flock");
+            if nearby {
+                OnlineSession::network_host_nearby(net, id, quic, "Ann", 0, HostConfig::new(1))
+            } else {
+                OnlineSession::network_host(net, id, quic, "Ann", 0, HostConfig::new(1))
+            }
+        };
+        let loopback = |by: JoinedBy| {
+            let link = LoopbackHub::new(LoopClock::real(), 1).connect_as(LoopbackConfig::PERFECT, LinkPath::Lan, None);
+            OnlineSession::wrap(ClientSession::new(Box::new(link), "Bo", 1), None, None, by)
+        };
+        // With frames, and from the background tick with none.
+        for background in [false, true] {
+            let run = |s: OnlineSession| {
+                put(s);
+                let mut p = Phone::signed_out("end", Box::new(crate::ui::screens::settings::SettingsScreen::new()));
+                for _ in 0..5 {
+                    if background {
+                        p.e.background_tick();
+                    } else {
+                        p.e.frame(1.0 / 60.0, (1080, 2400), 2.625, egui::RawInput::default());
+                    }
+                }
+                (take(), p.toast())
+            };
+            let ended = Some("My Signet approval ended, so you left the game.".to_string());
+            for by in [JoinedBy::Code, JoinedBy::Keep] {
+                let (s, toast) = run(loopback(by));
+                assert!(s.is_none(), "{by:?}");
+                assert_eq!(toast, ended);
+            }
+            let (s, toast) = run(room(false));
+            assert!(s.is_none());
+            assert_eq!(toast, ended);
+            for by in [JoinedBy::Nearby, JoinedBy::Bluetooth] {
+                let (s, toast) = run(loopback(by));
+                assert!(s.is_some(), "{by:?} goes on");
+                assert_eq!(toast, None);
+            }
+            let (s, toast) = run(room(true));
+            let mut s = s.expect("a nearby-only room goes on");
+            assert_eq!(toast, None);
+            assert!(pump_until(&mut [&mut s], 5, |s| s[0].lobby().is_some_and(|l| l.seats[0].persona.is_none())), "the host's seat has no persona any more");
+            assert_eq!(net::own_persona(&s.net.as_ref().unwrap().1), None);
+        }
+    }
+
+    /// The name others will see can be changed where it is shown.
+    #[test]
+    fn a_signed_out_player_changes_their_name_on_the_menu() {
+        let _slot = slot_lock();
+        let mut p = Phone::signed_out("Ann", Box::new(MultiplayerScreen::new()));
+        p.settle();
+        p.click("mp-name");
+        p.settle();
+        for key in ["kp-bs", "kp-bs", "kp-bs", "kp-B", "kp-O", "kp-done"] {
+            p.click(key);
+        }
+        p.frame();
+        assert_eq!(p.e.svc.profile.play_name().to_lowercase(), "bo");
+        assert!(!p.buttons().iter().any(|b| b.starts_with("kp-")), "the keypad is closed");
+        assert_eq!(Profile::load(&p.e.svc.data_dir).name.to_lowercase(), "bo", "saved");
+        // Back closes the keypad, not the menu.
+        p.click("mp-name");
+        p.frame();
+        p.e.request_back();
+        p.settle();
+        assert_eq!(p.names(), ["multiplayer"]);
+    }
+
+    #[test]
+    fn nearby_play_uses_no_relay_or_stun() {
+        let dir = std::env::temp_dir();
+        let c = nearby_net_config(&dir);
+        assert!(c.relays.is_empty() && c.stun.is_empty() && !c.relay_fallback);
+        assert!(!net_config(&dir).relays.is_empty(), "online play still does");
+    }
 }

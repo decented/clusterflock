@@ -141,6 +141,10 @@ impl KeepsScreen {
 }
 
 impl Screen for KeepsScreen {
+    fn needs_online(&self) -> bool {
+        !self.sample
+    }
+
     fn name(&self) -> &'static str {
         "keeps"
     }

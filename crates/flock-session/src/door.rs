@@ -12,7 +12,10 @@
 //!
 //! Persona checks are done by each door's transport ([`crate::net::QuicHost`]
 //! verifies every joiner's attestation before `Joined`); this type passes the
-//! verified persona through unchanged.
+//! verified persona through unchanged. Whether a joiner without one may play
+//! as a guest is each door's decision too: the Bluetooth door knows what it
+//! is, and the LAN/WAN door goes by the admission its joiner proved, never by
+//! the path either of them reports here.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -233,6 +236,7 @@ fn from_bluetooth_door(gen: u32, ev: HostNetEvent) -> Option<HostNetEvent> {
     Some(match ev {
         HostNetEvent::Joined { persona, .. } => HostNetEvent::Joined { peer: key, path: LinkPath::Bluetooth, persona },
         HostNetEvent::Left { .. } => HostNetEvent::Left { peer: key },
+        HostNetEvent::ApprovalEnded { .. } => HostNetEvent::ApprovalEnded { peer: key },
         HostNetEvent::Reliable { bytes, .. } => HostNetEvent::Reliable { peer: key, bytes },
         HostNetEvent::Lossy { bytes, .. } => HostNetEvent::Lossy { peer: key, bytes },
     })
@@ -242,6 +246,7 @@ fn peer_of(ev: &HostNetEvent) -> PeerKey {
     match ev {
         HostNetEvent::Joined { peer, .. }
         | HostNetEvent::Left { peer }
+        | HostNetEvent::ApprovalEnded { peer }
         | HostNetEvent::Reliable { peer, .. }
         | HostNetEvent::Lossy { peer, .. } => *peer,
     }
@@ -374,6 +379,7 @@ mod tests {
             assert_eq!(from_bluetooth_door(0, joined(3, claimed)), Some(joined(3 + BT_BASE, LinkPath::Bluetooth)));
         }
         assert_eq!(from_bluetooth_door(0, HostNetEvent::Left { peer: 3 }), Some(HostNetEvent::Left { peer: 3 + BT_BASE }));
+        assert_eq!(from_bluetooth_door(0, HostNetEvent::ApprovalEnded { peer: 3 }), Some(HostNetEvent::ApprovalEnded { peer: 3 + BT_BASE }));
         assert!(is_bt(3 + BT_BASE) && !is_bt(3));
     }
 

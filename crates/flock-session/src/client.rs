@@ -299,7 +299,8 @@ pub struct ClientSession {
     hat: u8,
     phase: ClientPhase,
     host: Option<HostIdentity>,
-    /// The host's verified persona (`npub1...`), once checked.
+    /// The host's verified persona (`npub1...`), once checked; `None` too for
+    /// a nearby host who is not signed in.
     host_persona: Option<String>,
     /// Bluetooth: `Some(local ms)` from the moment the transport connected
     /// while the host check was pending. Set once, never reset.
@@ -377,7 +378,8 @@ impl ClientSession {
         self.host.as_ref()
     }
     /// The host's verified My Signet persona (`npub1...`): from the link for
-    /// online/Nearby joins, from the post-Accept check for Bluetooth.
+    /// online/Nearby joins, from the post-Accept check for Bluetooth. `None` in
+    /// the lobby: a nearby host who is not signed in.
     pub fn host_persona(&self) -> Option<&str> {
         self.host_persona.as_deref()
     }
@@ -626,6 +628,12 @@ impl ClientSession {
                     self.on_snapshot(s, now);
                 }
             }
+            ClientNetEvent::HostApprovalEnded => {
+                self.host_persona = None;
+                if let Some(h) = self.host.as_mut() {
+                    h.persona = None;
+                }
+            }
             ClientNetEvent::Disconnected { host_left, reason } => {
                 if self.phase.is_dead() {
                     return; // keep the more specific reason
@@ -720,7 +728,7 @@ impl ClientSession {
                 }
                 match self.transport.verify_host(&json) {
                     Ok(persona) => {
-                        self.host_persona = Some(persona);
+                        self.host_persona = persona;
                         self.host_check_since = None;
                         self.seated_at = None;
                         if self.my_seat.is_some() && matches!(self.phase, ClientPhase::Connecting(_)) {

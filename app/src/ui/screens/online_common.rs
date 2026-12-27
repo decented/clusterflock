@@ -4,7 +4,8 @@
 //! to the gameplay screens.
 
 use crate::ui::art::{self, from_f3, rgba};
-use crate::ui::{theme, widgets};
+use crate::ui::widgets::{self, Btn};
+use crate::ui::theme;
 use egui::{pos2, vec2, Align2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 use flock_render::{Accessory, PlayerStyle};
 
@@ -178,6 +179,39 @@ pub fn door_badge(p: &Painter, left_top: Pos2, door: Door, state: DoorState, tm:
     }
     p.galley(pos2(rect.left() + 28.0, rect.center().y - g.size().y / 2.0), g, theme::TEXT);
     rect
+}
+
+/// The name others will see, with a Change button (a player who is not signed
+/// in). `true` when Change was tapped.
+pub fn name_row(ui: &mut egui::Ui, rect: Rect, salt: &str, name: &str) -> bool {
+    let p = ui.painter().clone();
+    widgets::panel(&p, rect, 14.0);
+    let btn_w = 76.0;
+    let x = rect.left() + 14.0;
+    p.text(pos2(x, rect.top() + 13.0), Align2::LEFT_CENTER, "Others see you as", theme::ui_medium(10.5), theme::TEXT_DIM);
+    let size = art::fit_size(&p, name, theme::ui_bold, 15.0, rect.width() - btn_w - 30.0);
+    p.text(pos2(x, rect.bottom() - 15.0), Align2::LEFT_CENTER, name, theme::ui_bold(size), theme::TEXT);
+    let b = Rect::from_min_max(pos2(rect.right() - btn_w - 6.0, rect.top() + 4.0), pos2(rect.right() - 6.0, rect.bottom() - 4.0));
+    widgets::button(ui, b, salt, &Btn::new("Change").size(13.5)).clicked()
+}
+
+/// Draw the name keypad over the page and act on it. The page ignores its own
+/// taps while one is open.
+pub fn run_name_pad(pad: &mut Option<super::name_pad::NamePad>, ctx: &mut super::Ctx, ui: &mut egui::Ui) {
+    let Some(k) = pad.as_mut() else { return };
+    k.tick(ctx.dt);
+    ui.set_clip_rect(ctx.viewport.screen);
+    match k.draw(ctx, ui, ctx.viewport.safe) {
+        Some(true) => {
+            k.save(ctx);
+            *pad = None;
+        }
+        Some(false) => {
+            crate::ui::feedback::back(ctx);
+            *pad = None;
+        }
+        None => {}
+    }
 }
 
 /// A spinning arc (connecting).

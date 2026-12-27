@@ -34,8 +34,16 @@ pub enum Quality {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
-    /// Display name, 12 characters max.
+    /// The name the player typed, 12 characters max. Read [`Profile::play_name`]
+    /// for the one to show.
     pub name: String,
+    /// The name of the persona allowed to play online, while there is one (set
+    /// by the engine, never stored).
+    #[serde(skip)]
+    pub persona_name: Option<String>,
+    /// `name` is the player's own. Before nearby play without a sign-in the
+    /// persona's name was written over it; the engine undoes that once.
+    pub own_name: bool,
     pub music_volume: f32,
     pub effects_volume: f32,
     pub haptics: bool,
@@ -110,6 +118,8 @@ impl Default for Profile {
     fn default() -> Self {
         Profile {
             name: PLAIN_NAME.into(),
+            persona_name: None,
+            own_name: false,
             music_volume: 0.6,
             effects_volume: 0.9,
             haptics: true,
@@ -167,15 +177,11 @@ fn random_seed() -> u32 {
 }
 
 /// A display name cleaned for other players to see: no control characters,
-/// trimmed, at most [`NAME_MAX`] characters, `fallback` when nothing is left.
+/// ticks or invisible characters, trimmed, at most [`NAME_MAX`] characters,
+/// `fallback` when nothing is left.
 pub fn sanitize_name(name: &str, fallback: &str) -> String {
-    let n: String = name.chars().filter(|c| !c.is_control()).take(NAME_MAX).collect();
-    let n = n.trim();
-    if n.is_empty() {
-        fallback.to_string()
-    } else {
-        n.to_string()
-    }
+    let n = flock_session::proto::sanitize_name(name, fallback);
+    n.chars().take(NAME_MAX).collect::<String>().trim_end().to_string()
 }
 
 impl Profile {
@@ -272,6 +278,31 @@ impl Profile {
     /// The colour asked for in multiplayer lobbies (0..6): the saved choice, else one drawn from the name seed.
     pub fn preferred_colour(&self) -> u8 {
         self.colour.unwrap_or((self.name_seed % 6) as u8) % 6
+    }
+
+    /// The name to show, here and to others: the persona's while it may play
+    /// online, else the one the player typed.
+    pub fn play_name(&self) -> &str {
+        self.persona_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The name of the persona signed in now, and whether it may play online.
+    /// The first time, a typed name that is really the persona's (see
+    /// [`Profile::own_name`]) goes back to the generated one, so it is not what
+    /// others see in a nearby game played without the persona.
+    pub fn set_persona_name(&mut self, name: Option<String>, allowed: bool) {
+        if let Some(n) = &name {
+            if !std::mem::replace(&mut self.own_name, true) && self.name == *n {
+                self.name = self.fallback_name();
+            }
+        }
+        self.persona_name = name.filter(|_| allowed);
+    }
+
+    /// The player typed a name (empty: back to the generated one).
+    pub fn set_typed_name(&mut self, name: &str) {
+        self.name = sanitize_name(name, &self.fallback_name());
+        self.own_name = true;
     }
 
     /// What an emptied name field becomes.
@@ -452,6 +483,35 @@ mod tests {
         assert_eq!(p.name, default_name(5));
         assert_eq!(p.music_volume, 0.6);
         assert_eq!(p.effects_volume, 0.0);
+    }
+
+    #[test]
+    fn a_persona_name_is_shown_while_it_may_play_online_and_never_becomes_the_typed_one() {
+        let dir = temp("persona-name");
+        let mut p = Profile { name: "Ada".into(), name_seed: 5, ..Profile::default() };
+        p.set_persona_name(Some("Pat".into()), true);
+        assert_eq!((p.play_name(), p.name.as_str()), ("Pat", "Ada"));
+        p.save(&dir);
+        assert_eq!(Profile::load(&dir).play_name(), "Ada", "the persona's name is not stored");
+        p.set_persona_name(None, false);
+        assert_eq!(p.play_name(), "Ada");
+        // A profile written when the persona's name was put over the typed one.
+        let mut old = Profile { name: "Pat".into(), name_seed: 5, ..Profile::default() };
+        old.set_persona_name(Some("Pat".into()), true);
+        old.set_persona_name(None, false);
+        assert_eq!(old.play_name(), default_name(5));
+        // Signed in and not allowed online: the same, and the persona is not named.
+        let mut waiting = Profile { name: "Pat".into(), name_seed: 5, ..Profile::default() };
+        waiting.set_persona_name(Some("Pat".into()), false);
+        assert_eq!(waiting.play_name(), default_name(5));
+        // Typing that very name afterwards is the player's choice.
+        old.set_typed_name(" Pat ");
+        old.set_persona_name(Some("Pat".into()), true);
+        old.set_persona_name(None, false);
+        assert_eq!(old.play_name(), "Pat");
+        old.set_typed_name("");
+        assert_eq!(old.play_name(), default_name(5));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

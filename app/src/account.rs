@@ -1,4 +1,6 @@
-//! My Signet owns sign-in and online approval; solo play only needs sign-in.
+//! My Signet owns sign-in and online approval. Only online play needs them:
+//! solo, Bluetooth and same Wi-Fi play need neither, and while nobody is signed
+//! in this module opens no connection until the player asks to sign in.
 
 use decented_net::Identity;
 use decented_signet::{PermissionAsk, PermissionEvent, SignIn, SignInEvent, Signet, SignetConfig, SignOutOutcome, Task};
@@ -48,7 +50,13 @@ impl Account {
         account
     }
 
+    /// Read the stored sign-in, if there is one.
     fn reload(&mut self) {
+        self.signet = None;
+        if has_sign_in(&self.dir) { self.open_signet(); }
+    }
+
+    fn open_signet(&mut self) {
         match Identity::load_or_create(&self.dir) {
             Ok(identity) => self.signet = Some(Signet::open(config(&self.dir), signet_keys(&identity))),
             Err(reason) => { self.signet = None; self.message = format!("Couldn't open this device's account: {reason}"); }
@@ -72,10 +80,11 @@ impl Account {
 
     pub fn sign_in(&mut self) {
         if self.busy() || self.signed_in() { return; }
+        if self.signet.is_none() { self.open_signet(); }
         if self.signet.as_ref().is_some_and(|s| s.sign_in_refusal().is_some()) {
             if let Err(reason) = self.retire_key() { self.message = reason; return; }
+            if self.signet.is_none() { self.open_signet(); }
         }
-        if self.signet.is_none() { self.reload(); }
         if let Some(s) = &self.signet {
             self.login = Some(s.sign_in_with_signet());
             self.message = "Connecting to My Signet…".into();
@@ -153,7 +162,7 @@ impl Account {
                 PermissionEvent::Approved(_) => {
                     self.permission = None; self.link_ready = false; self.message = "Online play approved.".into();
                 }
-                PermissionEvent::Denied => { self.permission = None; self.link_ready = false; self.message = "Not allowed this time. You can still play solo.".into(); }
+                PermissionEvent::Denied => { self.permission = None; self.link_ready = false; self.message = "Not allowed this time. You can still play solo and nearby.".into(); }
                 PermissionEvent::TimedOut => { self.permission = None; self.link_ready = false; self.message = "No answer yet. Ask again and keep My Signet open.".into(); }
                 PermissionEvent::Failed { reason } => { self.permission = None; self.link_ready = false; self.message = reason; }
             }
@@ -164,7 +173,7 @@ impl Account {
                 self.signet = None;
                 if let Err(reason) = self.retire_key() { self.message = reason; return; }
             }
-            self.message = "Signed out. Sign in to play.".into();
+            self.message = "Signed out. Solo and nearby games still work.".into();
         }
         if std::mem::take(&mut self.open_link) {
             let link = self.login.as_ref().map(SignIn::app_link)
@@ -176,11 +185,27 @@ impl Account {
     }
 }
 
-/// All real host/join paths check persisted approval again, before opening sockets.
+/// Whether a sign-in is stored in `dir`, read from the files alone: opening a
+/// [`Signet`] dials its relays. The names are those of the pinned signet-play.
+fn has_sign_in(dir: &Path) -> bool {
+    ["session.json", "signin.json"].iter().any(|f| dir.join("signet").join(f).exists())
+}
+
+/// This device's identity for a nearby game (same Wi-Fi or Bluetooth): with
+/// the approval while there is a valid one, without it for everyone else, who
+/// plays as a guest.
+pub fn identity_for_nearby(dir: &Path) -> Result<Identity, String> {
+    if has_sign_in(dir) {
+        if let Ok(identity) = identity_for_online(dir) { return Ok(identity); }
+    }
+    Identity::load_or_create(dir)
+}
+
+/// Every online host/join path checks the persisted approval again, before opening sockets.
 pub fn identity_for_online(dir: &Path) -> Result<Identity, String> {
     let identity = Identity::load_or_create(dir)?;
     let signet = Signet::open(config(dir), signet_keys(&identity));
-    if !signet.is_signed_in() { return Err("Sign in with My Signet to play.".into()); }
+    if !signet.is_signed_in() { return Err("Sign in with My Signet to play online.".into()); }
     let attestation = signet.attestation_json().ok_or("Ask My Signet to approve online play first.")?;
     Ok(identity.with_attestation(attestation))
 }
@@ -244,6 +269,23 @@ mod tests {
         }
     }
 
+    /// Nobody signed in: no Signet is opened, so no relay is dialled, at launch
+    /// or for a nearby game.
+    #[test]
+    fn a_signed_out_account_opens_no_connection() {
+        let dir = std::env::temp_dir().join(format!("gameflock-signet-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let account = Account::open(&dir);
+        assert!(account.signet.is_none());
+        assert!(!account.signed_in() && !account.online_allowed() && !account.busy());
+        assert_eq!(account.name(), None);
+        assert!(identity_for_online(&dir).is_err());
+        let first = identity_for_nearby(&dir).unwrap();
+        assert_eq!(first.attestation(), None);
+        assert_eq!(identity_for_nearby(&dir).unwrap().pubkey(), first.pubkey());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn dependant_login_does_not_allow_online_until_a_signed_approval_and_survives_restart() {
         let dir = std::env::temp_dir().join(format!("gameflock-signet-flow-{}", std::process::id()));
@@ -264,6 +306,8 @@ mod tests {
         assert_eq!(account.name().as_deref(), Some("Test player"));
         assert!(!account.online_allowed());
         assert!(identity_for_online(&dir).is_err());
+        assert!(has_sign_in(&dir));
+        assert_eq!(identity_for_nearby(&dir).unwrap().attestation(), None, "signed in, not approved: a guest nearby");
         account.ask_online();
         wait(&mut account, &mut platform, |_, p| p.opened.len() >= 2);
         response(&net, &persona, &platform.opened[1], true, false);
@@ -276,6 +320,7 @@ mod tests {
         wait(&mut account, &mut platform, |a, _| !a.busy());
         assert!(account.online_allowed());
         assert!(identity_for_online(&dir).unwrap().attestation().is_some());
+        assert_eq!(identity_for_nearby(&dir).unwrap().attestation(), identity_for_online(&dir).unwrap().attestation());
         let restored = Account::open(&dir);
         assert!(restored.signed_in()); assert!(restored.online_allowed());
         drop(restored);
@@ -284,6 +329,8 @@ mod tests {
         assert!(!account.signed_in()); assert!(!account.online_allowed());
         assert_ne!(Identity::load_or_create(&dir).unwrap().pubkey(), identity.pubkey());
         assert!(identity_for_online(&dir).is_err());
+        assert!(!has_sign_in(&dir));
+        assert_eq!(identity_for_nearby(&dir).unwrap().attestation(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

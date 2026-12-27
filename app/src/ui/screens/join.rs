@@ -330,6 +330,11 @@ impl Screen for JoinScreen {
         "join"
     }
 
+    /// A room code or an invite is online; the connecting page of a Nearby or Bluetooth join is not.
+    fn needs_online(&self) -> bool {
+        self.door == Door::Online && !self.staged
+    }
+
     fn on_background(&mut self, _ctx: &mut Ctx) {
         feedback::on_background();
     }
@@ -355,6 +360,11 @@ impl Screen for JoinScreen {
                 };
             if !same {
                 online::leave();
+                if self.door != Door::Online && super::account::gate(ctx).is_some() {
+                    // From a nearby join to an online one: a new screen, so the engine asks
+                    // for the sign-in it needs.
+                    return Transition::Replace(Box::new(JoinScreen::with_target(target)));
+                }
                 // A fresh link is not a My Keeps row: its own secret is the one to dial.
                 self.saved = false;
                 self.auto = Some(target);
@@ -449,7 +459,12 @@ impl Screen for JoinScreen {
                     Step::Gone => self.stage = Stage::Failed("The connection was cancelled.".into()),
                     Step::Waiting if age > GIVE_UP_SECS && self.door != Door::Bluetooth => {
                         log::info!("join: gave up after {age:.0}s");
-                        self.fail(ctx, "That's taking too long. Check you are online and the host is still waiting, then try again.".into());
+                        let why = if self.door == Door::Nearby {
+                            "That's taking too long. Check you are both on the same Wi-Fi and the host is still waiting, then try again."
+                        } else {
+                            "That's taking too long. Check you are online and the host is still waiting, then try again."
+                        };
+                        self.fail(ctx, why.into());
                     }
                     Step::Waiting => {}
                 }
@@ -503,7 +518,7 @@ impl Screen for JoinScreen {
             .unwrap_or_else(|| ("Joining\u{2026}".to_string(), false)),
             _ => (String::new(), false),
         };
-        let progress = if waiting || door == Door::Bluetooth {
+        let progress = if door == Door::Bluetooth {
             "Stay close to the host and keep Bluetooth on.".to_string()
         } else if self.attempt > 1 && invite {
             format!("Still looking for the Keep\u{2026} (try {})", self.attempt)

@@ -740,6 +740,48 @@ fn the_multiplayer_menu_with_keeps_stays_inside_the_safe_area_and_apart() {
     }
 }
 
+/// What a player who is not signed in sees, on a small, a usual and a large phone.
+#[test]
+fn the_nearby_screens_without_a_sign_in_stay_inside_the_safe_area_and_apart() {
+    let _slot = slot_lock();
+    type Page = (&'static str, fn() -> Box<dyn Screen>, &'static [&'static str]);
+    const PAGES: [Page; 9] = [
+        ("menu", || Box::new(MultiplayerScreen::guest_sample()), &["mp-0", "mp-1", "mp-2", "mp-3", "mp-name", "mp-account", "mp-paste-invite", "mp-keeps"]),
+        ("nearby", || Box::new(screens::nearby::NearbyScreen::guest_sample()), &["nearby-host", "nearby-bluetooth", "nearby-code", "nearby-name", "nearby-join-0"]),
+        ("nearby-empty", || Box::new(screens::nearby::NearbyScreen::guest_empty_sample()), &["nearby-host", "nearby-name"]),
+        ("bt-join", || Box::new(screens::bluetooth::BluetoothScreen::guest_scan_sample()), &["bt-join-0", "bt-name"]),
+        ("bt-host", || Box::new(screens::bluetooth::BluetoothScreen::guest_host_sample()), &["bt-host", "bt-name"]),
+        ("signin", || Box::new(screens::account::AccountScreen::sample()), &["signet-action", "signet-nearby"]),
+        ("lobby-host", || Box::new(LobbyScreen::nearby_guest_host_sample()), &["lobby-ready", "lobby-start", "lobby-accept", "lobby-decline"]),
+        ("lobby-host-in", || Box::new(LobbyScreen::nearby_host_sample()), &["lobby-ready", "lobby-start"]),
+        ("lobby-guest", || Box::new(LobbyScreen::nearby_guest_sample()), &["lobby-ready"]),
+    ];
+    for (w, h, top) in [(320.0, 640.0, 24.0), (360.0, 740.0, 24.0), (360.0, 800.0, 48.0), (412.0, 915.0, 48.0)] {
+        for (tag, page, wanted) in PAGES {
+            let (safe, rects) = painted_buttons(page(), w, h, top, test_dir(&format!("layout-{tag}")));
+            for salt in wanted {
+                assert!(rects.iter().any(|(s, ..)| s == salt), "{tag} {w}x{h}: no {salt}");
+            }
+            // Fully shown (not cut by a scroll area), inside, tall enough, apart.
+            let shown: Vec<_> = rects.iter().filter(|(_, r, clip)| clip.contains_rect(*r)).collect();
+            for salt in wanted {
+                assert!(shown.iter().any(|(s, ..)| s == salt), "{tag} {w}x{h}: {salt} is cut off");
+            }
+            for (i, (salt, r, _)) in shown.iter().enumerate() {
+                assert!(safe.contains_rect(*r), "{tag} {w}x{h}: {salt} {r:?} outside safe {safe:?}");
+                for (other, o, _) in &shown[i + 1..] {
+                    assert!(!r.shrink(0.5).intersects(o.shrink(0.5)), "{tag} {w}x{h}: {salt} {r:?} over {other} {o:?}");
+                }
+            }
+            if tag.starts_with("lobby-host") {
+                for salt in ["lobby-copy", "lobby-link", "lobby-share"] {
+                    assert!(!rects.iter().any(|(s, ..)| s == salt), "{salt} in a nearby-only room");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn my_keeps_and_the_question_before_connecting_stay_inside_the_safe_area() {
     let _slot = slot_lock();
