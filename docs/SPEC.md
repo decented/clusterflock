@@ -383,10 +383,18 @@ host-side admission gate and the client's invite join, below).
   from a local address) or the host handle itself is the Bluetooth door. The path a joiner
   reports is its claim and decides nothing; a room code or an invite always needs the
   attestation, on the same Wi-Fi too. An attestation that does not verify is dropped: not
-  stored, forwarded or shown. A refused joiner is disconnected, not banned.
+  stored, forwarded or shown. A refused joiner is disconnected, not banned. One who sent an
+  attestation is told to check the date and time on both phones, not to sign in.
+- Links that say nothing. A linked peer that sends no `Hello` within 10 s is dropped, without
+  a ban (`HELLO_MS`; someone waiting for Accept has said it and keeps their own 60 s). Each
+  door takes 15 links beside the host (`MAX_LINKS`), more than the seats and the Accept queue
+  need, and when only two places are left it drops silent peers at once: guests first, the
+  oldest first. The authority alone decides who is seated. The Nearby beacon counts links and
+  carries this larger size, so the Nearby list shows it capped at six and never says "full".
 - A joiner accepts a host with no valid attestation only where this phone dialled the LAN
   door or Bluetooth itself. A join by code or invite refuses one, whatever path it took,
-  and also leaves a host that seats this player without a persona, whatever the host says.
+  and also leaves a host that, once this player is seated, lists the seat with no persona or
+  another one, or does not list it (checked on every list and at each start).
   Nearby, a signed-in player seated as a guest is told so once. No Keep is saved from a
   host who is not signed in.
 - Names are chosen, not checked: ticks, badge-like symbols, private-use characters, variation

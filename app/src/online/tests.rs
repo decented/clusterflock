@@ -766,11 +766,17 @@ mod flow {
     fn only_a_nearby_dial_may_be_seated_as_a_guest() {
         let (net, id) = (quiet_net("dials"), net::test_identity());
         let room = LanRoom { name: "R".into(), code: "KWTQPM".into(), player_count: 1, max_players: 6, addr: "127.0.0.1:9".parse().unwrap(), token: Default::default() };
-        assert!(DetachedClient(Some(net::join_code(&net, &id, "KWTQPM"))).needs_own_persona());
-        assert!(DetachedClient(Some(net::join_invite(&net, &id, &[1; 32], id.pubkey().to_bytes()))).needs_own_persona());
-        assert!(!DetachedClient(Some(net::join_nearby(&net, &id, &room))).needs_own_persona());
+        let (_, mine) = net::own_persona(&id).unwrap();
         let (a, _b) = decented_net::virtual_pair("joiner", "host", 8);
-        assert!(!DetachedClient(Some(net::join_bluetooth(&net, &id, a))).needs_own_persona());
+        let online = [net::join_code(&net, &id, "KWTQPM"), net::join_invite(&net, &id, &[1; 32], id.pubkey().to_bytes())];
+        let nearby = [net::join_nearby(&net, &id, &room), net::join_bluetooth(&net, &id, a)];
+        for (links, anyones) in [(online, false), (nearby, true)] {
+            for link in links.map(|l| DetachedClient(Some(l))) {
+                assert!(link.accepts_own_seat(Some(&mine)));
+                assert_eq!(link.accepts_own_seat(None), anyones);
+                assert_eq!(link.accepts_own_seat(Some("npub1somebodyelse")), anyones);
+            }
+        }
     }
 
     /// Nothing is saved from a host who is not signed in, not even a pass that
@@ -803,6 +809,24 @@ mod flow {
             if signed_in {
                 assert!(!got[0].1.as_deref().unwrap_or("").contains('\u{2714}'), "{:?}", got[0].1);
             }
+        }
+    }
+
+    /// The count on a Nearby room is of links, some of which may never become
+    /// players, so it does not stop anyone from trying.
+    #[test]
+    fn a_nearby_room_with_many_links_can_still_be_joined() {
+        let _slot = slot_lock();
+        let (net, id) = (quiet_net("links-host"), net::test_identity());
+        let quic = net::host_room(&net, &id, "Ann's flock");
+        let host = OnlineSession::network_host(net, id, quic, "Ann", 0, HostConfig::new(3));
+        for (player_count, max_players) in [(6, 6), (16, 16)] {
+            let room = LanRoom { player_count, max_players, ..listed(&host) };
+            let mut b = Phone::signed_out("Bo-links", Box::new(crate::ui::screens::nearby::NearbyScreen::listing(vec![room])));
+            b.settle();
+            b.click("nearby-join-0");
+            b.settle();
+            assert_eq!(b.top(), "join");
         }
     }
 }

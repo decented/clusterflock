@@ -53,6 +53,7 @@ use decented_net::{
     RoomInfo,
 };
 
+use crate::host::MAX_LINKS;
 use crate::transport::{ClientNetEvent, ClientTransport, HostIdentity, HostNetEvent, HostTransport, LinkPath, PeerKey};
 
 // Signet Play 0.8 and Fray expose different versions of the public key
@@ -72,11 +73,17 @@ pub const APP_TAG: &str = "gameflock";
 const _: () = assert!(decented_net::MAX_RELIABLE_LEN == crate::proto::MAX_RELIABLE_LEN);
 
 /// The close reason a joiner without a valid approval is given. Our own code
-/// for it, not text to show: [`GUEST_REFUSED`] is what they read.
+/// for it, not text to show: [`GUEST_REFUSED`] or [`APPROVAL_REFUSED`] is what
+/// they read.
 const NEEDS_SIGN_IN: &str = "needs sign-in";
 
 /// Shown to a joiner refused for want of a valid My Signet approval.
 pub const GUEST_REFUSED: &str = "This host only lets in players signed in with My Signet.";
+
+/// Shown instead to a joiner who did send an approval: the host could not
+/// verify it, and a wrong clock is the likely reason.
+pub const APPROVAL_REFUSED: &str =
+    "The host couldn't check your My Signet sign-in. Check both phones have the right date and time.";
 
 /// Network settings for Flock with the data dir where the identity key lives.
 pub fn net_config(data_dir: impl AsRef<Path>) -> NetConfig {
@@ -84,6 +91,7 @@ pub fn net_config(data_dir: impl AsRef<Path>) -> NetConfig {
     // A newer snapshot supersedes queued positions. Keep reliable course
     // rows and lobby messages on their existing budget.
     cfg.lossy_send_queue_bytes = 3072;
+    cfg.max_room_players = MAX_LINKS as u8;
     cfg
 }
 
@@ -92,11 +100,18 @@ pub fn load_identity(data_dir: impl AsRef<Path>) -> Result<Identity, String> {
     Identity::load_or_create(data_dir.as_ref())
 }
 
+/// A door with more places than the room has seats: the seats are the
+/// authority's to give, and a full door would refuse a player before the
+/// authority hears of them (see [`MAX_LINKS`]).
+pub(crate) fn room_info(name: String) -> RoomInfo {
+    RoomInfo { name, max_players: MAX_LINKS as u8 }
+}
+
 /// Start hosting a room. The same room is reachable by its room code online
 /// and shows up to Nearby browsers on the LAN. Read the code from
 /// [`QuicHost::code`] once `is_ready()`.
 pub fn host_room(cfg: &NetConfig, id: &Identity, room_name: &str) -> QuicHost {
-    let room = RoomInfo { name: room_name.chars().take(24).collect(), max_players: crate::proto::MAX_SEATS as u8 };
+    let room = room_info(room_name.chars().take(24).collect());
     QuicHost::new(decented_net::host(cfg, id, room))
 }
 
@@ -105,10 +120,7 @@ pub fn host_room(cfg: &NetConfig, id: &Identity, room_name: &str) -> QuicHost {
 /// the host's name; fray withholds the host's attestation from the welcome
 /// (anyone in radio range can read it).
 pub fn host_bluetooth(cfg: &NetConfig, id: &Identity, room_label: &str, links: VirtualLinkReceiver) -> QuicHost {
-    let room = RoomInfo {
-        name: bluetooth_room_name(room_label),
-        max_players: crate::proto::MAX_SEATS as u8,
-    };
+    let room = room_info(bluetooth_room_name(room_label));
     QuicHost { bluetooth: true, ..QuicHost::new(decented_net::host_virtual(cfg, id, room, links)) }
 }
 
@@ -119,18 +131,18 @@ pub fn bluetooth_room_name(room_label: &str) -> String {
 
 /// Join by room code (online, through the relays).
 pub fn join_code(cfg: &NetConfig, id: &Identity, code: &str) -> QuicClient {
-    QuicClient::new(decented_net::join(cfg, id, code))
+    QuicClient::new(decented_net::join(cfg, id, code), id)
 }
 
 /// Join a room at a known address with its LAN admission token (the
 /// headless smoke check; tests).
 pub fn join_addr(cfg: &NetConfig, id: &Identity, addr: std::net::SocketAddr, lan_token: &str) -> QuicClient {
-    QuicClient::new(decented_net::join_addr(cfg, id, addr, lan_token))
+    QuicClient::new(decented_net::join_addr(cfg, id, addr, lan_token), id)
 }
 
 /// Join a room found by [`browse_nearby`]. The host need not be signed in.
 pub fn join_nearby(cfg: &NetConfig, id: &Identity, room: &LanRoom) -> QuicClient {
-    QuicClient { dialled: Dialled::Lan, ..QuicClient::new(decented_net::join_lan(cfg, id, room)) }
+    QuicClient { dialled: Dialled::Lan, ..QuicClient::new(decented_net::join_lan(cfg, id, room), id) }
 }
 
 /// Join by invite (online, through the relays): the Keep's runtime public key
@@ -139,7 +151,7 @@ pub fn join_nearby(cfg: &NetConfig, id: &Identity, room: &LanRoom) -> QuicClient
 /// is joined. A failure is worded for a Keep, not a room code: see
 /// [`join_failure_text_for`].
 pub fn join_invite(cfg: &NetConfig, id: &Identity, secret: &[u8; 32], host_key: [u8; 32]) -> QuicClient {
-    QuicClient { invite: true, ..QuicClient::new(decented_net::join_invite(cfg, id, secret, host_key)) }
+    QuicClient { invite: true, ..QuicClient::new(decented_net::join_invite(cfg, id, secret, host_key), id) }
 }
 
 /// [`join_invite`] over a caller-supplied relay (tests, with Fray's
@@ -153,7 +165,7 @@ pub fn join_invite_with_relay(
 ) -> QuicClient {
     QuicClient {
         invite: true,
-        ..QuicClient::new(decented_net::join_invite_with_relay(cfg, id, secret, host_key, relay))
+        ..QuicClient::new(decented_net::join_invite_with_relay(cfg, id, secret, host_key, relay), id)
     }
 }
 
@@ -168,7 +180,7 @@ pub const CODE_NO_ANSWER: &str = "No game answered that code. Check the code and
 /// Join over a Bluetooth link (the radio's `connect` result). The host need
 /// not be signed in.
 pub fn join_bluetooth(cfg: &NetConfig, id: &Identity, link: VirtualLink) -> QuicClient {
-    QuicClient { dialled: Dialled::Bluetooth, ..QuicClient::new(decented_net::join_virtual(cfg, id, link)) }
+    QuicClient { dialled: Dialled::Bluetooth, ..QuicClient::new(decented_net::join_virtual(cfg, id, link), id) }
 }
 
 /// Listen for Nearby rooms; `poll()` returns the current list.
@@ -544,10 +556,15 @@ pub struct QuicClient {
     deferred: bool,
     /// Joined by invite, so a failure is worded for a Keep, not a code.
     invite: bool,
+    /// This phone sent the host an approval.
+    sent_approval: bool,
+    /// The persona that approval names (`npub1...`).
+    own_persona: Option<String>,
 }
 
 impl QuicClient {
-    pub fn new(handle: ClientHandle) -> Self {
+    /// An online join by `handle`, dialled as `id`.
+    pub fn new(handle: ClientHandle, id: &Identity) -> Self {
         QuicClient {
             handle: Some(handle),
             dialled: Dialled::Online,
@@ -557,6 +574,8 @@ impl QuicClient {
             host_key: None,
             deferred: false,
             invite: false,
+            sent_approval: id.attestation().is_some_and(|a| !a.is_empty()),
+            own_persona: persona_named_by(id),
         }
     }
 
@@ -642,7 +661,7 @@ impl ClientTransport for QuicClient {
             ClientEvent::Reliable(b) => ClientNetEvent::Reliable(b.to_vec()),
             ClientEvent::Lossy(b) => ClientNetEvent::Lossy(b.to_vec()),
             ClientEvent::Disconnected { reason: DisconnectReason::KickedWith(why) } if why == NEEDS_SIGN_IN => {
-                ClientNetEvent::Failed(GUEST_REFUSED.into())
+                ClientNetEvent::Failed(if self.sent_approval { APPROVAL_REFUSED } else { GUEST_REFUSED }.into())
             }
             ClientEvent::Disconnected { reason } => ClientNetEvent::Disconnected {
                 host_left: reason == DisconnectReason::HostLeft,
@@ -687,8 +706,8 @@ impl ClientTransport for QuicClient {
         Ok(info.map(|i| persona_npub(i.persona)))
     }
 
-    fn needs_own_persona(&self) -> bool {
-        self.dialled == Dialled::Online
+    fn accepts_own_seat(&self, persona: Option<&str>) -> bool {
+        self.dialled != Dialled::Online || (persona.is_some() && persona == self.own_persona.as_deref())
     }
 }
 
@@ -714,6 +733,15 @@ pub fn own_persona(id: &Identity) -> Option<(String, String)> {
     let json = id.attestation()?.to_string();
     let info = verify_persona(Some(&json), &signet_key(id.pubkey()), unix_now()).ok()?;
     Some((json, persona_npub(info.persona)))
+}
+
+/// The persona the identity's attestation names (`npub1...`), whatever this
+/// phone's clock says: the host goes by its own clock.
+fn persona_named_by(id: &Identity) -> Option<String> {
+    let json = id.attestation()?;
+    let event = serde_json::from_str(json).ok()?;
+    let while_valid = decented_signet::attestation::valid_until_of(&event)?;
+    verify_persona(Some(json), &signet_key(id.pubkey()), while_valid).ok().map(|info| persona_npub(info.persona))
 }
 
 /// A runtime identity vouched for by a synthetic `persona`, signed now (the

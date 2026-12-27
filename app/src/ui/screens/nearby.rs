@@ -18,6 +18,7 @@ use crate::ui::widgets::{self, Btn, S2, S3};
 use crate::ui::{feedback, theme};
 use egui::{pos2, vec2, Align2, Rect, Stroke};
 use flock_session::net::{LanBrowser, LanRoom};
+use flock_session::proto::MAX_SEATS;
 
 pub struct NearbyScreen {
     browser: Option<LanBrowser>,
@@ -207,7 +208,9 @@ impl Screen for NearbyScreen {
                     let e = widgets::enter(t, 1 + i);
                     widgets::staged(ui, e, vec2(0.0, 28.0), |ui, off| {
                         let r = r.translate(off);
-                        let full = room.player_count >= room.max_players;
+                        // Everyone linked, even who has yet to say Hello, so it never means "full":
+                        // a full room is not advertised, and its host says so to who still tries.
+                        let seats = room.max_players.min(MAX_SEATS as u8);
                         let resp = ui.interact(r.intersect(list), egui::Id::new(("nearby-row", i)), egui::Sense::click());
                         let (scale, _) = widgets::press_fx(ui, egui::Id::new(("nearby-row", i)), &resp);
                         let rr = Rect::from_center_size(r.center(), r.size() * scale);
@@ -217,12 +220,11 @@ impl Screen for NearbyScreen {
                         let name_size = art::fit_size(&clip, &name, theme::title, 20.0, rr.width() - 200.0);
                         clip.text(pos2(rr.left() + 58.0, rr.center().y - 11.0), Align2::LEFT_CENTER, name, theme::title(name_size), theme::TEXT);
                         clip.text(pos2(rr.left() + 58.0, rr.center().y + 13.0), Align2::LEFT_CENTER, format!("Same Wi-Fi  \u{b7}  {}", room.addr.ip()), theme::ui_medium(11.5), theme::TEXT_DIM);
-                        let count = format!("{}/{}", room.player_count, room.max_players);
-                        clip.text(pos2(rr.right() - 96.0, rr.center().y - 6.0), Align2::RIGHT_CENTER, count, theme::numbers(21.0), if full { theme::LASER } else { theme::GOLD });
+                        let count = format!("{}/{seats}", room.player_count.min(seats));
+                        clip.text(pos2(rr.right() - 96.0, rr.center().y - 6.0), Align2::RIGHT_CENTER, count, theme::numbers(21.0), theme::GOLD);
                         clip.text(pos2(rr.right() - 96.0, rr.center().y + 14.0), Align2::RIGHT_CENTER, "flockers", theme::ui_medium(9.5), theme::TEXT_DIM);
                         let jb = Rect::from_center_size(pos2(rr.right() - 50.0, rr.center().y), vec2(74.0, 38.0));
-                        let b = if full { Btn::new("Full").enabled(false) } else { Btn::primary("Join") };
-                        if widgets::button(ui, jb, &format!("nearby-join-{i}"), &b.size(17.0)).clicked() || (resp.clicked() && !full) {
+                        if widgets::button(ui, jb, &format!("nearby-join-{i}"), &Btn::primary("Join").size(17.0)).clicked() || resp.clicked() {
                             join = Some(i);
                         }
                     });

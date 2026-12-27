@@ -177,8 +177,8 @@ impl ClientTransport for DetachedClient {
     fn verify_host(&mut self, attestation: &str) -> Result<Option<String>, String> {
         self.0.as_mut().ok_or("closed")?.verify_host(attestation)
     }
-    fn needs_own_persona(&self) -> bool {
-        self.0.as_ref().is_some_and(|q| q.needs_own_persona())
+    fn accepts_own_seat(&self, persona: Option<&str>) -> bool {
+        self.0.as_ref().is_none_or(|q| q.accepts_own_seat(persona))
     }
 }
 

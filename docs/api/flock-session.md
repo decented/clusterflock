@@ -176,7 +176,8 @@ s.decline(peer) -> bool
 
 **Accept prompt**: name the joiner by its verified persona (`persona`,
 `npub1...`; show it shortened) with the typed `name` beside it. Unanswered
-joiners are turned away after 60 s. Bluetooth joiners see
+joiners are turned away after 60 s (a peer that never says `Hello` is dropped
+after 10 s and is never listed here). Bluetooth joiners see
 `ClientPhase::Waiting` ("Waiting for the host to accept") until then; after
 Accept the joiner verifies the host's persona before showing the lobby
 (`s.host_persona()`; `None` in the lobby = a host who is not signed in).
@@ -190,10 +191,11 @@ Bluetooth doors (`QuicHost::set_nearby_guests(true)` and
 `flock-headless` and any host with an admission gate leave them off. There is no
 Accept step on the LAN door: anyone on the same Wi-Fi can join. By code or
 invite every joiner needs a valid approval, and so does the host; a host that
-turns a guest away gives `Failed(net::GUEST_REFUSED)`, and a host that seats an
-online joiner without a persona is left with `Failed(client::SEAT_UNVERIFIED)`
-(`ClientTransport::needs_own_persona`: a transport that wraps another must pass
-it on). Nearby, `s.host_could_not_check_me()` says a signed-in player was seated
+turns a guest away gives `Failed(net::GUEST_REFUSED)`, or
+`Failed(net::APPROVAL_REFUSED)` to a joiner who did send an approval, and a host
+that does not list an online joiner's seat with their own persona is left with
+`Failed(client::SEAT_UNVERIFIED)` (`ClientTransport::accepts_own_seat`: a
+transport that wraps another must pass it on). Nearby, `s.host_could_not_check_me()` says a signed-in player was seated
 as a guest. Show a name from outside the lobby (a room, a Keep) through
 `online::plain_name`; seat and match names arrive cleaned.
 

@@ -139,8 +139,9 @@ impl KeepRig {
     /// A phone joining the room by its code, as for any phone host.
     fn join_code(&self, name: &str) -> OnlineSession {
         let code = self.link.with_lan(|q| q.code().expect("code").to_string());
-        let handle = decented_net::join_with_relay(&self.cfg, &approved(), &code, Box::new(self.hub.client()));
-        OnlineSession::network_client(QuicClient::new(handle), name, 0, JoinedBy::Code)
+        let id = approved();
+        let handle = decented_net::join_with_relay(&self.cfg, &id, &code, Box::new(self.hub.client()));
+        OnlineSession::network_client(QuicClient::new(handle, &id), name, 0, JoinedBy::Code)
     }
 
     fn now(&self) -> u64 {
@@ -863,8 +864,9 @@ fn off_a_keep_there_is_no_invite_to_this_keep() {
     let mut rig = KeepRig::new("invite-off", 1, true);
     for by in [JoinedBy::Code, JoinedBy::Nearby, JoinedBy::Bluetooth] {
         let code = rig.link.with_lan(|q| q.code().expect("code").to_string());
-        let handle = decented_net::join_with_relay(&rig.cfg, &approved(), &code, Box::new(rig.hub.client()));
-        let mut guest = OnlineSession::network_client(QuicClient::new(handle), "Bo", 0, by);
+        let id = approved();
+        let handle = decented_net::join_with_relay(&rig.cfg, &id, &code, Box::new(rig.hub.client()));
+        let mut guest = OnlineSession::network_client(QuicClient::new(handle, &id), "Bo", 0, by);
         assert!(rig.run_until(&mut [&mut guest], 20, |_, s| in_lobby(s[0])), "{by:?}");
         assert_eq!(guest.keep_key(), None, "{by:?} is not a Keep join");
         put(guest);

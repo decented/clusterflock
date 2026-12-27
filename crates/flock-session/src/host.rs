@@ -22,6 +22,10 @@
 //!   [`HostAuthority::accept_pending`]; [`HostAuthority::decline_pending`] or
 //!   [`PENDING_MS`] without an answer disconnects it. A waiting peer's other
 //!   messages are ignored.
+//! * A linked peer that says no Hello within [`HELLO_MS`] is dropped, without
+//!   a ban. A door has more places ([`MAX_LINKS`]) than the room has seats, and
+//!   while few are left the silent peers go at once, guests first and the
+//!   oldest first, so links that say nothing cannot keep a player out.
 //! * After acceptance a Bluetooth joiner is sent the host's attestation
 //!   (`ToClient::HostAttestation`) to verify the host it could not check
 //!   before joining. A host that is not signed in sends it empty, in a room
@@ -57,6 +61,15 @@ pub const SILENCE_MS: u64 = 6000;
 pub const PENDING_MS: u64 = 60_000;
 /// Joiners waiting for Accept at once (more are turned away).
 pub const MAX_PENDING: usize = 6;
+/// A linked peer that has not said Hello by then is dropped (a real joiner says
+/// it as soon as it is connected).
+pub const HELLO_MS: u64 = 10_000;
+/// The room size a door is opened with, the host included: every seat, everyone
+/// waiting for Accept, and room for peers who have yet to say Hello. Who gets a
+/// seat is decided here ([`MAX_SEATS`]), not by the door.
+pub const MAX_LINKS: usize = 16;
+/// Places kept free at each door by dropping silent peers early.
+const FREE_LINKS: usize = 2;
 /// Most world ticks stepped in one `update` (a stalled app catches up gradually).
 const MAX_CATCH_UP: u32 = 12;
 /// Inputs queued per seat at most.
@@ -147,6 +160,8 @@ pub struct PendingJoiner {
 struct Link {
     path: LinkPath,
     persona: Option<String>,
+    /// Host time it linked (ms).
+    since: u64,
 }
 
 struct Human {
@@ -572,6 +587,7 @@ impl HostAuthority {
             self.on_net_event(ev);
         }
         self.expire_pending(now);
+        self.drop_unspoken(now);
         match self.phase {
             HostPhase::Lobby => {
                 if self.cfg.auto_start && self.can_start() && self.humans.iter().all(|h| h.ready) {
@@ -601,10 +617,9 @@ impl HostAuthority {
         match ev {
             HostNetEvent::Joined { peer, path, persona } => {
                 log::debug!("[host] peer {peer} linked via {path:?}");
-                self.links.insert(peer, Link { path, persona });
+                self.links.insert(peer, Link { path, persona, since: self.now });
             }
             HostNetEvent::Left { peer } => {
-                self.links.remove(&peer);
                 self.pending.retain(|p| p.peer != peer);
                 self.on_left(peer);
             }
@@ -631,6 +646,34 @@ impl HostAuthority {
         for peer in late {
             self.pending.retain(|p| p.peer != peer);
             self.refuse(peer, "The host didn't answer.");
+        }
+    }
+
+    /// Drop the linked peers that have said no Hello for too long, and sooner
+    /// where a door is running out of places: someone reconnecting over and
+    /// over must not keep it full. Not a ban. Waiting joiners have said Hello.
+    fn drop_unspoken(&mut self, now: u64) {
+        let is_bt = |l: &Link| l.path == LinkPath::Bluetooth;
+        let mut unspoken: Vec<(bool, u64, PeerKey, bool)> = self
+            .links
+            .iter()
+            .filter(|(p, _)| **p < LOCAL_PEER_BASE && !self.by_peer.contains_key(p) && !self.pending.iter().any(|w| w.peer == **p))
+            .map(|(p, l)| (l.persona.is_some(), l.since, *p, is_bt(l)))
+            .collect();
+        // Guests before approved players, the oldest first.
+        unspoken.sort_unstable();
+        for bluetooth in [false, true] {
+            let linked = self.links.iter().filter(|(p, l)| **p < LOCAL_PEER_BASE && is_bt(l) == bluetooth).count();
+            let mut over = linked.saturating_sub(MAX_LINKS - 1 - FREE_LINKS);
+            for &(_, since, peer, _) in unspoken.iter().filter(|u| u.3 == bluetooth) {
+                if over == 0 && now.saturating_sub(since) <= HELLO_MS {
+                    continue;
+                }
+                over = over.saturating_sub(1);
+                log::info!("[host] {peer} said nothing: dropped");
+                self.links.remove(&peer);
+                self.transport.disconnect(peer);
+            }
         }
     }
 
@@ -664,6 +707,7 @@ impl HostAuthority {
     /// Tell a peer why and drop its link (no ban).
     fn refuse(&mut self, peer: PeerKey, why: &str) {
         self.send(peer, &ToClient::Closed(why.into()));
+        self.links.remove(&peer);
         self.transport.disconnect(peer);
     }
 
@@ -752,8 +796,8 @@ impl HostAuthority {
         let link = self.links.get(&peer).cloned();
         let (path, persona) = match (host, link) {
             (true, _) => (SeatPath::Local, self.host_persona.clone()),
-            (false, Some(Link { path: LinkPath::Bluetooth, persona })) => (SeatPath::Bluetooth, persona),
-            (false, Some(Link { path: LinkPath::Local, persona })) => (SeatPath::Local, persona),
+            (false, Some(Link { path: LinkPath::Bluetooth, persona, .. })) => (SeatPath::Bluetooth, persona),
+            (false, Some(Link { path: LinkPath::Local, persona, .. })) => (SeatPath::Local, persona),
             (false, Some(Link { persona, .. })) => (SeatPath::Network, persona),
             (false, None) => {
                 log::warn!("[host] hello from {peer} with no admitted link refused");
@@ -877,7 +921,9 @@ impl HostAuthority {
         }
     }
 
+    /// The peer is gone, or its link is about to be dropped.
     fn on_left(&mut self, peer: PeerKey) {
+        self.links.remove(&peer);
         let Some(id) = self.by_peer.remove(&peer) else { return };
         let Some(i) = self.humans.iter().position(|h| h.id == id) else { return };
         let h = self.humans.remove(i);

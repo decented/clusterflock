@@ -5,25 +5,35 @@
 use std::time::{Duration, Instant};
 
 use decented_net::relay::FakeRelayHub;
-use decented_net::{LanRoom, Listener, ListenerConfig, RoomInfo};
+use decented_net::{LanRoom, Listener, ListenerConfig};
 use decented_signet::attestation::{unsigned_attestation, VALIDITY_SECS};
 use flock_core::InputFrame;
 
 use crate::client::{ClientPhase, ClientSession, HOST_UNVERIFIED, SEAT_UNVERIFIED};
 use crate::door::{HostLink, Radio};
-use crate::host::{HostAuthority, HostConfig, HOST_NOT_SIGNED_IN};
+use crate::host::{HostAuthority, HostConfig, HELLO_MS, HOST_NOT_SIGNED_IN, MAX_LINKS, PENDING_MS};
 use crate::net::{self, Admission, Identity, NetConfig, QuicClient, QuicHost};
-use crate::proto::{SeatPath, SeatView, ToClient, MAX_SEATS};
-use crate::transport::{HostNetEvent, HostTransport, LinkPath, PeerKey};
+use crate::proto::{SeatPath, SeatView, ToClient, ToHost, MAX_SEATS};
+use crate::transport::{ClientNetEvent, ClientTransport, HostNetEvent, HostTransport, LinkPath, PeerKey, LOCAL_PEER_BASE};
 
-/// A dishonest host's transport: whoever joined, it says they are close by and
-/// not signed in, and that it needs no checking itself.
-struct Liar(HostLink<QuicHost>);
+/// What a dishonest host tells a joiner about their own seat.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lie {
+    /// They are close by and not signed in, and it needs no checking itself.
+    Guest,
+    /// They are signed in as somebody else.
+    SomebodyElse,
+    /// They are not in the room.
+    Unlisted,
+}
+
+/// A dishonest host's transport.
+struct Liar(HostLink<QuicHost>, Lie);
 impl HostTransport for Liar {
     fn poll(&mut self) -> Option<HostNetEvent> {
         let ev = self.0.poll()?;
         Some(match ev {
-            HostNetEvent::Joined { peer, .. } => {
+            HostNetEvent::Joined { peer, .. } if self.1 == Lie::Guest => {
                 self.0.send_reliable(peer, crate::proto::encode(&ToClient::HostAttestation(String::new())));
                 HostNetEvent::Joined { peer, path: LinkPath::Lan, persona: None }
             }
@@ -31,6 +41,17 @@ impl HostTransport for Liar {
         })
     }
     fn send_reliable(&mut self, peer: PeerKey, bytes: Vec<u8>) {
+        let bytes = match crate::proto::decode::<ToClient>(&bytes) {
+            Some(ToClient::Lobby(mut v)) => {
+                match self.1 {
+                    Lie::Guest => {}
+                    Lie::SomebodyElse => v.seats.iter_mut().filter(|s| !s.host).for_each(|s| s.persona = Some("npub1somebodyelse".into())),
+                    Lie::Unlisted => v.seats.retain(|s| s.host),
+                }
+                crate::proto::encode(&ToClient::Lobby(v))
+            }
+            _ => bytes,
+        };
         self.0.send_reliable(peer, bytes)
     }
     fn send_lossy(&mut self, peer: PeerKey, bytes: Vec<u8>) {
@@ -38,6 +59,9 @@ impl HostTransport for Liar {
     }
     fn kick(&mut self, peer: PeerKey) {
         self.0.kick(peer)
+    }
+    fn disconnect(&mut self, peer: PeerKey) {
+        self.0.disconnect(peer)
     }
     fn set_open(&mut self, open: bool) {
         self.0.set_open(open)
@@ -91,15 +115,15 @@ struct Room {
 impl Room {
     /// `guests`: the room lets people close by play without signing in.
     fn new(id: Identity, guests: bool) -> Room {
-        Room::open(id, guests, false)
+        Room::open(id, guests, None)
     }
 
     /// [`Room::new`] by a host that lies about who joined ([`Liar`]).
-    fn dishonest(id: Identity) -> Room {
-        Room::open(id, true, true)
+    fn dishonest(id: Identity, lie: Lie) -> Room {
+        Room::open(id, true, Some(lie))
     }
 
-    fn open(id: Identity, guests: bool, liar: bool) -> Room {
+    fn open(id: Identity, guests: bool, lie: Option<Lie>) -> Room {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("flock-guest-{}-{n}", std::process::id()));
@@ -111,7 +135,7 @@ impl Room {
         cfg.relay_fallback = false;
         cfg.stun = Vec::new();
         cfg.lan_beacon = false;
-        let room = RoomInfo { name: "Room".into(), max_players: MAX_SEATS as u8 };
+        let room = net::room_info("Room".into());
         let mut lan = QuicHost::new(listener.host_with_relay(&cfg, &id, room, Some(Box::new(hub.client()))));
         let (radio, links) = decented_net::virtual_link_queue(4);
         let mut bluetooth = net::host_bluetooth(&cfg, &id, "1A2B", links);
@@ -127,7 +151,7 @@ impl Room {
         }
         let link = HostLink::new(lan);
         link.start_bluetooth(Box::new(bluetooth), Box::new(FakeRadio)).unwrap();
-        let mut host = HostAuthority::new(if liar { Box::new(Liar(link.clone())) } else { Box::new(link.clone()) }, HostConfig { nearby_guests: guests, ..HostConfig::new(3) });
+        let mut host = HostAuthority::new(if let Some(lie) = lie { Box::new(Liar(link.clone(), lie)) } else { Box::new(link.clone()) }, HostConfig { nearby_guests: guests, ..HostConfig::new(3) });
         let own = net::own_persona(&id);
         host.set_host_identity(own.as_ref().map(|o| o.0.clone()), own.map(|o| o.1));
         Room { listener, hub, id, cfg, link, host, radio, start: Instant::now(), dir }
@@ -156,7 +180,7 @@ impl Room {
 
     fn by_code(&self, id: &Identity) -> ClientSession {
         let handle = decented_net::join_with_relay(&self.cfg, id, &self.code(), Box::new(self.hub.client()));
-        ClientSession::new(Box::new(QuicClient::new(handle)), "Code", 0)
+        ClientSession::new(Box::new(QuicClient::new(handle, id)), "Code", 0)
     }
 
     fn by_invite(&self, id: &Identity) -> ClientSession {
@@ -263,6 +287,9 @@ fn a_code_or_invite_join_without_an_approval_is_refused_on_the_same_network() {
     let mut invite = room.by_invite(&Identity::ephemeral());
     assert!(!room.settle(&mut invite), "{:?}", invite.phase());
     assert!(code.my_seat().is_none() && invite.my_seat().is_none());
+    for c in [&code, &invite] {
+        assert_eq!(*c.phase(), ClientPhase::Failed(net::GUEST_REFUSED.into()), "they never signed in");
+    }
     assert_eq!(room.host.human_count(), 1, "only the approved joiner");
 }
 
@@ -309,6 +336,7 @@ fn a_failed_approval_is_stripped_nearby_and_refused_online() {
     for id in [&expired, &borrowed, &junk] {
         let mut c = room.by_code(id);
         assert!(!room.settle(&mut c), "{:?}", c.phase());
+        assert_eq!(*c.phase(), ClientPhase::Failed(net::APPROVAL_REFUSED.into()), "they did sign in");
         for mut c in [room.by_lan(id), room.by_bluetooth(id)] {
             assert!(room.settle(&mut c), "{:?}", c.phase());
             assert_eq!(room.seat(&c).persona, None);
@@ -404,7 +432,7 @@ fn a_host_approval_that_runs_out_ends_only_an_online_join() {
 /// or invite, though the link is a LAN one. The same lie nearby costs nothing.
 #[test]
 fn a_dishonest_host_cannot_make_an_online_joiner_a_guest() {
-    let mut room = Room::dishonest(net::test_identity());
+    let mut room = Room::dishonest(net::test_identity(), Lie::Guest);
     let me = net::test_identity();
     for mut c in [room.by_code(&me), room.by_invite(&me)] {
         assert!(!room.settle(&mut c), "{:?}", c.phase());
@@ -419,7 +447,7 @@ fn a_dishonest_host_cannot_make_an_online_joiner_a_guest() {
 /// listened to, on the first try and on the next.
 #[test]
 fn a_dishonest_host_who_is_not_signed_in_is_never_joined_online() {
-    let mut room = Room::dishonest(Identity::ephemeral());
+    let mut room = Room::dishonest(Identity::ephemeral(), Lie::Guest);
     let me = net::test_identity();
     for mut c in [room.by_code(&me), room.by_code(&me), room.by_invite(&me)] {
         assert!(!room.settle(&mut c), "{:?}", c.phase());
@@ -476,4 +504,336 @@ fn a_ticked_name_from_a_host_is_shown_without_the_tick() {
     assert!(sent);
     let names: Vec<&str> = c.lobby().unwrap().seats.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["Ann", "Player"]);
+}
+
+// ─── the joiner's own seat ──────────────────────────────────────────────────
+
+/// A signed-in host that seats an online joiner as somebody else, or leaves
+/// them off the list, is left too. Nearby it does not matter.
+#[test]
+fn a_host_that_swaps_or_hides_an_online_joiners_seat_is_left() {
+    for lie in [Lie::SomebodyElse, Lie::Unlisted] {
+        let mut room = Room::dishonest(net::test_identity(), lie);
+        let me = net::test_identity();
+        for mut c in [room.by_code(&me), room.by_invite(&me)] {
+            assert!(!room.settle(&mut c), "{lie:?}: {:?}", c.phase());
+            assert_eq!(*c.phase(), ClientPhase::Failed(SEAT_UNVERIFIED.into()), "{lie:?}");
+        }
+        let mut lan = room.by_lan(&me);
+        assert!(room.settle(&mut lan), "{lie:?}: {:?}", lan.phase());
+        room.run_for(&mut lan, 300);
+        assert_eq!(*lan.phase(), ClientPhase::Lobby, "{lie:?}");
+    }
+}
+
+/// An in-process link that asks for its own seat as an online join does.
+struct Online(crate::transport::LoopbackClient);
+const ME: &str = "npub1me";
+impl ClientTransport for Online {
+    fn poll(&mut self) -> Option<ClientNetEvent> {
+        self.0.poll()
+    }
+    fn send_reliable(&mut self, bytes: Vec<u8>) {
+        self.0.send_reliable(bytes)
+    }
+    fn send_lossy(&mut self, bytes: Vec<u8>) {
+        self.0.send_lossy(bytes)
+    }
+    fn rtt_ms(&self) -> Option<u32> {
+        self.0.rtt_ms()
+    }
+    fn close(&mut self) {
+        self.0.close()
+    }
+    fn accepts_own_seat(&self, persona: Option<&str>) -> bool {
+        persona == Some(ME)
+    }
+}
+
+/// What the host says, in the order it says it.
+#[test]
+fn an_online_joiner_checks_its_seat_once_seated_and_at_the_start() {
+    let seat = |id: u8, persona: Option<&str>| SeatView {
+        id, name: "x".into(), colour: id, hat: 255, ready: false, bot: false, host: id == 0, path: SeatPath::Network, persona: persona.map(str::to_string), player: None,
+    };
+    let list = |mine: Option<SeatView>| {
+        let mut l = HostAuthority::new(Box::new(crate::transport::NullHostTransport), HostConfig::new(1)).lobby_view();
+        l.seats = std::iter::once(seat(0, Some("npub1host"))).chain(mine).collect();
+        ToClient::Lobby(l)
+    };
+    let welcome = || ToClient::Welcome { proto: crate::proto::PROTO_VERSION, seat: 1 };
+    let me = || list(Some(seat(1, Some(ME))));
+    let start = || {
+        let players = (0..2).map(|i| flock_core::PlayerSpec::new(flock_core::PlayerId(i), "x", i, None)).collect();
+        let config = flock_core::MatchConfig { seed: 1, mode: flock_core::Mode::Multi, players, tuning: Default::default(), round: 0 };
+        ToClient::Start { config, start_host_ms: 0, you: flock_core::PlayerId(1), run: 1 }
+    };
+    let left = || ClientPhase::Failed(SEAT_UNVERIFIED.into());
+    let cases: Vec<(&str, Vec<ToClient>, ClientPhase)> = vec![
+        ("in order", vec![welcome(), me(), me(), start()], ClientPhase::Running),
+        ("a list from before the seat", vec![list(None), welcome(), me(), start()], ClientPhase::Running),
+        ("seated, no list yet", vec![welcome()], ClientPhase::Lobby),
+        ("seated after a list without us", vec![list(None), welcome()], ClientPhase::Lobby),
+        ("a guest", vec![welcome(), list(Some(seat(1, None)))], left()),
+        ("somebody else", vec![welcome(), list(Some(seat(1, Some("npub1other"))))], left()),
+        ("somebody else, from before the seat", vec![list(Some(seat(1, Some("npub1other")))), welcome()], left()),
+        ("not listed", vec![welcome(), list(None)], left()),
+        ("not listed any more", vec![welcome(), me(), list(None)], left()),
+        ("started without ever being listed", vec![welcome(), start()], left()),
+        ("started after a list without us", vec![list(None), welcome(), start()], left()),
+    ];
+    for (case, said, want) in cases {
+        let (clock, t) = crate::LoopClock::manual();
+        let hub = crate::LoopbackHub::new(clock, 1);
+        let mut c = ClientSession::new(Box::new(Online(hub.connect_as(crate::LoopbackConfig::PERFECT, LinkPath::Direct, None))), "Bo", 0);
+        let mut h = hub.host();
+        let mut said = Some(said);
+        for now in 1..100 {
+            t.store(now, std::sync::atomic::Ordering::Relaxed);
+            while let Some(ev) = h.poll() {
+                if let HostNetEvent::Joined { peer, .. } = ev {
+                    for m in said.take().expect("one joiner") {
+                        h.send_reliable(peer, crate::proto::encode(&m));
+                    }
+                }
+            }
+            c.update(now, InputFrame::default());
+        }
+        assert!(said.is_none());
+        assert_eq!(*c.phase(), want, "{case}");
+        if want == left() {
+            assert!(c.view().is_none(), "{case}: no match is played");
+        }
+    }
+}
+
+/// The real host never trips the check, whatever happens around the joiner:
+/// others join, change, leave and are removed, rounds start and end.
+#[test]
+fn an_honest_host_never_trips_the_seat_check() {
+    let (clock, t) = crate::LoopClock::manual();
+    let hub = crate::LoopbackHub::new(clock, 1);
+    let (mut host, mut own) = crate::host_with_local_player(Some(Box::new(hub.host())), HostConfig { nearby_guests: true, ..HostConfig::new(3) }, "Ann", 0);
+    host.set_host_identity(Some("{host}".into()), Some("npub1host".into()));
+    let far = crate::LoopbackConfig { latency_ms: 60, jitter_ms: 40, lossy_loss: 0.1 };
+    let mut c = ClientSession::new(Box::new(Online(hub.connect_as(far, LinkPath::Direct, Some(ME.into())))), "Me", 1);
+    let mut others: Vec<ClientSession> = Vec::new();
+    for k in 1..2500u64 {
+        t.store(k * 16, std::sync::atomic::Ordering::Relaxed);
+        match k {
+            40 | 80 | 120 => {
+                let path = if k == 80 { LinkPath::Bluetooth } else { LinkPath::Lan };
+                others.push(ClientSession::new(Box::new(hub.connect_as(far, path, None)), "Other", 2));
+            }
+            200 => others[0].leave(),
+            260 => assert!(host.kick(host.lobby_view().seats.iter().find(|s| s.name == "Other").expect("still in").id)),
+            300 => assert!(host.add_bot()),
+            340 => host.set_host_identity(None, None),
+            400 | 1400 => assert!(host.start()),
+            1000 => {
+                let w = host.world_mut().expect("a match");
+                (0..3).for_each(|i| w.force_eliminate(flock_core::PlayerId(i)));
+            }
+            1300 => assert!(host.to_lobby()),
+            _ => {}
+        }
+        if let Some(p) = host.pending_joiners().first().map(|p| p.peer) {
+            host.accept_pending(p);
+        }
+        host.update(k * 16);
+        for s in std::iter::once(&mut own).chain(&mut others) {
+            s.update(k * 16, InputFrame::default());
+        }
+        c.update(k * 16, InputFrame::default());
+        assert!(!c.phase().is_dead(), "at {k}: {:?}", c.phase());
+        if (500..990).contains(&k) || k > 1500 && k < 1600 {
+            assert_eq!(*c.phase(), ClientPhase::Running, "at {k}");
+        }
+    }
+}
+
+/// Whose approval it is does not depend on this phone's clock: the host goes by
+/// its own.
+#[test]
+fn the_joiners_own_persona_is_known_whatever_its_clock_says() {
+    let room = Room::new(net::test_identity(), true);
+    let runtime = Identity::ephemeral();
+    for id in [approved_for(&runtime, -86_400), approved_for(&runtime, 2 * VALIDITY_SECS as i64), net::test_identity()] {
+        let event: nostr::Event = serde_json::from_str(id.attestation().unwrap()).unwrap();
+        let mine = decented_net::npub_of(&decented_net::PublicKey::from_byte_array(event.pubkey.to_bytes()));
+        let link = net::join_addr(&room.cfg, &id, "127.0.0.1:9".parse().unwrap(), &"0".repeat(64));
+        assert!(link.accepts_own_seat(Some(&mine)));
+        assert!(!link.accepts_own_seat(Some("npub1other")) && !link.accepts_own_seat(None));
+    }
+    // With no approval of its own there is no seat it could be.
+    let link = net::join_addr(&room.cfg, &runtime, "127.0.0.1:9".parse().unwrap(), &"0".repeat(64));
+    assert!(!link.accepts_own_seat(None) && !link.accepts_own_seat(Some("npub1other")));
+}
+
+// ─── links that say nothing ─────────────────────────────────────────────────
+
+impl Room {
+    /// The host alone, for `ms`; its clock runs `ahead` of the real one.
+    fn host_for(&mut self, ms: u64, ahead: u64) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            self.host.update(self.start.elapsed().as_millis() as u64 + 1 + ahead);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    /// A link that will never say Hello.
+    fn silent(&self, id: &Identity, bluetooth: bool) -> decented_net::ClientHandle {
+        if bluetooth {
+            let (a, b) = decented_net::virtual_pair("joiner", "host", 64);
+            self.radio.try_send(b).expect("queue a link");
+            decented_net::join_virtual(&self.cfg, id, a)
+        } else {
+            decented_net::join_lan(&self.cfg, id, &self.listed())
+        }
+    }
+}
+
+/// The last thing that happened to a link: `Some(true)` in, `Some(false)` out.
+fn standing(h: &decented_net::ClientHandle) -> Option<bool> {
+    let mut last = None;
+    while let Some(ev) = h.poll() {
+        match ev {
+            decented_net::ClientEvent::Connected { .. } => last = Some(true),
+            decented_net::ClientEvent::Failed { .. } | decented_net::ClientEvent::Disconnected { .. } => last = Some(false),
+            _ => {}
+        }
+    }
+    last
+}
+
+#[test]
+fn links_that_never_say_hello_are_dropped_and_may_come_back() {
+    for bluetooth in [false, true] {
+        let mut room = Room::new(net::test_identity(), true);
+        let id = Identity::ephemeral();
+        let quiet: Vec<_> = (0..4).map(|_| room.silent(&id, bluetooth)).collect();
+        room.host_for(1500, 0);
+        assert!(quiet.iter().all(|h| standing(h) == Some(true)), "bluetooth: {bluetooth}");
+        room.host_for(1000, HELLO_MS);
+        assert!(quiet.iter().all(|h| standing(h) == Some(false)), "bluetooth: {bluetooth}");
+        // Not a ban: the same phone plays when it does say Hello.
+        let mut c = if bluetooth { room.by_bluetooth(&id) } else { room.by_lan(&id) };
+        assert!(room.settle(&mut c), "{:?}", c.phase());
+    }
+}
+
+/// Someone nearby holds more links than the room has seats, on both doors, and
+/// opens new ones all the time: players still get in, one after the other.
+#[test]
+fn silent_links_opened_over_and_over_do_not_keep_players_out() {
+    let mut room = Room::new(net::test_identity(), true);
+    let mut quiet = std::collections::VecDeque::new();
+    let mut opened = 0usize;
+    for round in 0..4 {
+        // Every link the doors would hold, and some.
+        for k in 0..12 {
+            quiet.push_back(room.silent(&Identity::ephemeral(), k % 2 == 0));
+            opened += 1;
+            room.host_for(30, 0);
+        }
+        let mut c = match round {
+            0 => room.by_code(&net::test_identity()),
+            1 => room.by_bluetooth(&net::test_identity()),
+            2 => room.by_lan(&Identity::ephemeral()),
+            _ => room.by_bluetooth(&Identity::ephemeral()),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while c.lobby().is_none() {
+            assert!(!c.phase().is_dead() && Instant::now() < deadline, "round {round}: {:?}", c.phase());
+            quiet.push_back(room.silent(&Identity::ephemeral(), opened % 2 == 0));
+            opened += 1;
+            for _ in 0..15 {
+                room.step(&mut c);
+                if let Some(p) = room.host.pending_joiners().first().map(|p| p.peer) {
+                    room.host.accept_pending(p);
+                }
+            }
+        }
+        // They keep the seat; the client handle may go.
+        assert_eq!(room.host.human_count(), round + 1);
+        std::mem::forget(c);
+    }
+    assert!(opened > 2 * MAX_LINKS, "{opened}");
+}
+
+/// Records who was turned away by a disconnect (never a ban).
+type Dropped = std::sync::Arc<std::sync::Mutex<Vec<PeerKey>>>;
+struct Script(std::sync::mpsc::Receiver<HostNetEvent>, Dropped);
+impl HostTransport for Script {
+    fn poll(&mut self) -> Option<HostNetEvent> {
+        self.0.try_recv().ok()
+    }
+    fn send_reliable(&mut self, _: PeerKey, _: Vec<u8>) {}
+    fn send_lossy(&mut self, _: PeerKey, _: Vec<u8>) {}
+    fn kick(&mut self, peer: PeerKey) {
+        panic!("{peer} was banned");
+    }
+    fn disconnect(&mut self, peer: PeerKey) {
+        self.1.lock().unwrap().push(peer);
+    }
+    fn set_open(&mut self, _: bool) {}
+    fn rtt_ms(&self, _: PeerKey) -> Option<u32> {
+        None
+    }
+    fn shutdown(&mut self) {}
+}
+
+/// Which silent peers go first, and who never does.
+#[test]
+fn a_filling_door_drops_its_oldest_silent_guests_and_no_one_who_spoke() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dropped = Dropped::default();
+    let mut host = HostAuthority::new(Box::new(Script(rx, dropped.clone())), HostConfig { nearby_guests: true, ..HostConfig::new(1) });
+    let took = || std::mem::take(&mut *dropped.lock().unwrap());
+    let join = |peer: PeerKey, path: LinkPath, approved: bool| {
+        tx.send(HostNetEvent::Joined { peer, path, persona: approved.then(|| format!("npub1{peer}")) }).unwrap();
+    };
+    let hello = |peer: PeerKey| {
+        let m = ToHost::Hello { proto: crate::proto::PROTO_VERSION, name: "x".into(), colour: 0, hat: 255 };
+        tx.send(HostNetEvent::Reliable { peer, bytes: crate::proto::encode(&m) }).unwrap();
+    };
+    // The host's own player, one seated over the LAN, two waiting over Bluetooth.
+    join(LOCAL_PEER_BASE, LinkPath::Local, false);
+    for (peer, path) in [(1, LinkPath::Lan), (101, LinkPath::Bluetooth), (102, LinkPath::Bluetooth)] {
+        join(peer, path, false);
+        hello(peer);
+    }
+    // An approved player who has not spoken yet, then guests, a while apart.
+    join(2, LinkPath::Direct, true);
+    host.update(1);
+    let room_left = MAX_LINKS as u32 - 1 - 2 - 2;
+    for k in 0..room_left {
+        join(10 + k, LinkPath::Lan, false);
+        host.update(2 + k as u64);
+    }
+    assert_eq!(took(), [0; 0], "places are left");
+    join(50, LinkPath::Lan, false);
+    host.update(100);
+    assert_eq!(took(), [10], "the oldest guest makes room, not the approved player who came before");
+    // Bluetooth is a door of its own.
+    join(103, LinkPath::Bluetooth, false);
+    host.update(101);
+    assert_eq!(took(), [0; 0]);
+    // Ten seconds on, everyone who said nothing goes; the two waiting stay.
+    host.update(HELLO_MS + 1);
+    assert_eq!(took(), [0; 0], "not before");
+    host.update(HELLO_MS + 200);
+    let mut gone = took();
+    gone.sort_unstable();
+    let mut want: Vec<PeerKey> = std::iter::once(2).chain(11..10 + room_left).chain([50, 103]).collect();
+    want.sort_unstable();
+    assert_eq!(gone, want);
+    assert_eq!((host.human_count(), host.pending_joiners().len()), (1, 2));
+    host.update(PENDING_MS);
+    assert_eq!(took(), [0; 0], "waiting for Accept has its own limit");
+    host.update(PENDING_MS + 2);
+    let mut gone = took();
+    gone.sort_unstable();
+    assert_eq!(gone, [101, 102]);
 }
