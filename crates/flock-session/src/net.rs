@@ -41,6 +41,16 @@ use decented_net::{
 
 use crate::transport::{ClientNetEvent, ClientTransport, HostIdentity, HostNetEvent, HostTransport, LinkPath, PeerKey};
 
+// Signet Play 0.8 and Fray expose different versions of the public key
+// type. Preserve all 32 bytes at the boundary, including for Bluetooth.
+fn signet_key(key: decented_net::PublicKey) -> nostr::PublicKey {
+    nostr::PublicKey::from_byte_array(key.to_bytes())
+}
+
+fn persona_npub(key: nostr::PublicKey) -> String {
+    decented_net::npub_of(&decented_net::PublicKey::from_byte_array(key.to_bytes()))
+}
+
 /// The app tag that namespaces Flock's room codes, QUIC ALPN, LAN beacon and
 /// the attestation's app id. Must equal the app's `account::APP_ID`.
 pub const APP_TAG: &str = "gameflock";
@@ -127,7 +137,7 @@ pub fn join_invite_with_relay(
 }
 
 /// What a Keep that does not answer an invite join, or turns it away, means
-/// to the player. Fray words those for a code join ("Code not found"); an
+/// to the player. Fray words those for a code join; an
 /// invite has no code, and a revoked invite gets no answer at all.
 pub const INVITE_NO_ANSWER: &str = "The Keep didn't answer. The invite may have been revoked, or the Keep is offline.";
 pub const INVITE_NOT_ADMITTED: &str = "The Keep didn't let us in. The invite may have been revoked.";
@@ -153,6 +163,11 @@ pub fn join_failure_text(reason: &FailReason, stage: JoinStage) -> String {
 pub fn join_failure_text_for(reason: &FailReason, stage: JoinStage, invite: bool) -> String {
     match reason {
         FailReason::NoAnswer if invite => format!("{INVITE_NO_ANSWER} [{stage:?}]"),
+        FailReason::Network(detail) if invite && matches!(stage, JoinStage::FindingHost)
+            && detail.starts_with("A relay rejected a join offer and no host answered.") =>
+        {
+            format!("{INVITE_NO_ANSWER} [{stage:?}]")
+        }
         FailReason::NotAdmitted if invite => format!("{INVITE_NOT_ADMITTED} [{stage:?}]"),
         _ => format!("{reason} [{stage:?}]"),
     }
@@ -277,6 +292,15 @@ impl QuicHost {
     }
 }
 
+fn link_path(path: PathKind) -> LinkPath {
+    match path {
+        PathKind::Lan => LinkPath::Lan,
+        PathKind::Direct => LinkPath::Direct,
+        PathKind::Virtual => LinkPath::Bluetooth,
+        PathKind::Relayed => LinkPath::Relayed,
+    }
+}
+
 impl HostTransport for QuicHost {
     fn poll(&mut self) -> Option<HostNetEvent> {
         let h = self.handle.as_ref()?;
@@ -299,7 +323,7 @@ impl HostTransport for QuicHost {
                 HostEvent::PeerJoined { peer, path, pubkey, attestation, admitted_by, .. } => {
                     // ADMISSION: the persona attestation must verify for the
                     // runtime key this peer's handshake proved.
-                    let info = match verify_persona(attestation.as_deref(), &pubkey, now) {
+                    let info = match verify_persona(attestation.as_deref(), &signet_key(pubkey), now) {
                         Ok(info) => info,
                         Err(why) => {
                             log::info!("[net] {peer} refused: {why}");
@@ -308,11 +332,7 @@ impl HostTransport for QuicHost {
                             continue;
                         }
                     };
-                    let path = match path {
-                        PathKind::Lan => LinkPath::Lan,
-                        PathKind::Direct => LinkPath::Direct,
-                        PathKind::Virtual => LinkPath::Bluetooth,
-                    };
+                    let path = link_path(path);
                     if let Some(gate) = self.gate.as_mut() {
                         let join = JoinInfo { peer: peer.0, admitted_by, persona: info.persona.to_bytes(), path };
                         if let Err(why) = gate(&join) {
@@ -325,7 +345,7 @@ impl HostTransport for QuicHost {
                     self.approved.insert(peer.0, info.valid_until);
                     self.admitted.insert(peer.0, admitted_by);
                     self.paths.insert(peer.0, path);
-                    let persona = Some(decented_net::npub_of(&info.persona));
+                    let persona = Some(persona_npub(info.persona));
                     return Some(HostNetEvent::Joined { peer: peer.0, path, persona });
                 }
                 HostEvent::PeerLeft { peer, reason } => {
@@ -463,23 +483,19 @@ impl ClientTransport for QuicClient {
         Some(match h.poll()? {
             ClientEvent::Progress { stage } => ClientNetEvent::Progress(stage_text(stage).into()),
             ClientEvent::Connected { path, host_name, host_pubkey, attestation, .. } => {
-                let path = match path {
-                    PathKind::Lan => LinkPath::Lan,
-                    PathKind::Direct => LinkPath::Direct,
-                    PathKind::Virtual => LinkPath::Bluetooth,
-                };
+                let path = link_path(path);
                 self.path = Some(path);
                 let mut persona = None;
                 if path == LinkPath::Bluetooth {
                     // ADMISSION: a Bluetooth host withholds its attestation
                     // here; it is verified after Accept (`verify_host`).
-                    self.host_key = Some(host_pubkey);
+                    self.host_key = Some(signet_key(host_pubkey));
                     self.deferred = true;
                 } else {
-                    match verify_persona(attestation.as_deref(), &host_pubkey, unix_now()) {
+                    match verify_persona(attestation.as_deref(), &signet_key(host_pubkey), unix_now()) {
                         Ok(info) => {
                             self.allowed_until = Some(info.valid_until);
-                            persona = Some(decented_net::npub_of(&info.persona));
+                            persona = Some(persona_npub(info.persona));
                         }
                         Err(_) => {
                             self.reject();
@@ -543,7 +559,7 @@ impl ClientTransport for QuicClient {
         let info = verify_persona(Some(attestation), &key, unix_now())?;
         self.deferred = false;
         self.allowed_until = Some(info.valid_until);
-        Ok(decented_net::npub_of(&info.persona))
+        Ok(persona_npub(info.persona))
     }
 }
 
@@ -567,8 +583,8 @@ pub fn verify_persona(
 /// [`crate::HostAuthority::set_host_identity`].
 pub fn own_persona(id: &Identity) -> Option<(String, String)> {
     let json = id.attestation()?.to_string();
-    let info = verify_persona(Some(&json), &id.pubkey(), unix_now()).ok()?;
-    Some((json, decented_net::npub_of(&info.persona)))
+    let info = verify_persona(Some(&json), &signet_key(id.pubkey()), unix_now()).ok()?;
+    Some((json, persona_npub(info.persona)))
 }
 
 /// Shown to a host who tries to open the Bluetooth door without a valid
@@ -585,7 +601,7 @@ pub fn bluetooth_host_check(id: &Identity) -> Result<(), String> {
 /// A runtime identity vouched for by a synthetic `persona`, signed now (the
 /// headless host and tests; never the app, which signs in with My Signet).
 pub fn sign_identity(runtime: Identity, persona: &nostr::Keys) -> Result<Identity, String> {
-    let event = decented_signet::attestation::unsigned_attestation(APP_TAG, &persona.public_key(), &runtime.pubkey(), unix_now())
+    let event = decented_signet::attestation::unsigned_attestation(APP_TAG, &persona.public_key(), &signet_key(runtime.pubkey()), unix_now())
         .sign_with_keys(persona)
         .map_err(|e| e.to_string())?;
     Ok(runtime.with_attestation(serde_json::to_string(&event).map_err(|e| e.to_string())?))
@@ -608,9 +624,29 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn relay_rejection_preserves_the_distinction_between_codes_and_invites() {
+        let detail = "A relay rejected a join offer and no host answered. Check that both peers use a relay that accepts Fray room-code events.";
+        let reason = FailReason::Network(detail.into());
+        let text = |invite| join_failure_text_for(&reason, JoinStage::FindingHost, invite);
+        assert_eq!(text(true), format!("{INVITE_NO_ANSWER} [FindingHost]"));
+        assert_eq!(text(false), format!("{reason} [FindingHost]"));
+        let offline = FailReason::Network("offline".into());
+        assert_eq!(join_failure_text_for(&offline, JoinStage::FindingHost, true), format!("{offline} [FindingHost]"));
+    }
+
+    #[test]
+    fn transport_paths_distinguish_relay_from_direct_and_bluetooth() {
+        assert_eq!(link_path(PathKind::Lan), LinkPath::Lan);
+        assert_eq!(link_path(PathKind::Direct), LinkPath::Direct);
+        assert_eq!(link_path(PathKind::Virtual), LinkPath::Bluetooth);
+        assert_eq!(link_path(PathKind::Relayed), LinkPath::Relayed);
+    }
+
+    #[test]
     fn network_approval_is_signed_for_this_game_and_the_proven_runtime_key() {
         let persona = Keys::generate();
-        let runtime = Keys::generate();
+        let runtime = Identity::ephemeral();
+        let proof_key = signet_key(runtime.pubkey());
         let now = unix_now();
         let attest = |app, key: &nostr::PublicKey, at| {
             let event = decented_signet::attestation::unsigned_attestation(app, &persona.public_key(), key, at)
@@ -618,18 +654,18 @@ mod tests {
                 .unwrap();
             serde_json::to_string(&event).unwrap()
         };
-        let valid = attest(APP_TAG, &runtime.public_key(), now);
-        assert!(verify_persona(Some(&valid), &runtime.public_key(), now).is_ok());
-        assert!(verify_persona(None, &runtime.public_key(), now).is_err());
-        assert!(verify_persona(Some("{}"), &runtime.public_key(), now).is_err());
+        let valid = attest(APP_TAG, &proof_key, now);
+        assert!(verify_persona(Some(&valid), &proof_key, now).is_ok());
+        assert!(verify_persona(None, &proof_key, now).is_err());
+        assert!(verify_persona(Some("{}"), &proof_key, now).is_err());
         assert!(verify_persona(Some(&valid), &Keys::generate().public_key(), now).is_err());
-        assert!(verify_persona(Some(&attest("stampede", &runtime.public_key(), now)), &runtime.public_key(), now).is_err());
-        assert!(verify_persona(Some(&valid), &runtime.public_key(), now + 100 * 86400).is_err());
+        assert!(verify_persona(Some(&attest("stampede", &proof_key, now)), &proof_key, now).is_err());
+        assert!(verify_persona(Some(&valid), &proof_key, now + 100 * 86400).is_err());
         let tampered = valid.replace("gameflock", "gameflock-edited");
-        assert!(verify_persona(Some(&tampered), &runtime.public_key(), now).is_err());
-        let id = sign_identity(Identity::from_keys(runtime.clone()), &persona).unwrap();
+        assert!(verify_persona(Some(&tampered), &proof_key, now).is_err());
+        let id = sign_identity(runtime.clone(), &persona).unwrap();
         let (_, npub) = own_persona(&id).unwrap();
-        assert_eq!(npub, decented_net::npub_of(&persona.public_key()));
+        assert_eq!(npub, persona_npub(persona.public_key()));
         assert!(own_persona(&Identity::ephemeral()).is_none());
     }
 
@@ -700,7 +736,7 @@ mod tests {
             me.phase()
         );
         let p = host.pending_joiners()[0].clone();
-        assert_eq!(p.persona.as_deref(), Some(decented_net::npub_of(&joiner_persona.public_key()).as_str()));
+        assert_eq!(p.persona.as_deref(), Some(persona_npub(joiner_persona.public_key()).as_str()));
         assert_eq!(host.human_count(), 0);
         assert!(host.accept_pending(p.peer));
         assert!(pump(&mut host, &mut [&mut me], t0, |_, c| *c[0].phase() == ClientPhase::Lobby), "seated: {:?}", me.phase());

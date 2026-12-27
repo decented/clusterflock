@@ -254,7 +254,7 @@ fn the_gate_sees_the_persona_that_passed_the_check_and_a_borrowed_approval_never
     }
     // The persona the gate saw is the one the lobby shows for that seat.
     let seats = rig.host.lobby_view().seats;
-    let npub1 = decented_net::npub_of(&nostr::PublicKey::from_slice(&persona1).unwrap());
+    let npub1 = decented_net::npub_of(&decented_net::PublicKey::from_byte_array(persona1));
     assert_eq!(seats.iter().filter(|s| s.persona.as_deref() == Some(npub1.as_str())).count(), 1);
     // Someone else's approval on my runtime key (a persona it was not signed
     // for), an approval for another game, and no approval at all: the
@@ -267,7 +267,7 @@ fn the_gate_sees_the_persona_that_passed_the_check_and_a_borrowed_approval_never
         let event = decented_signet::attestation::unsigned_attestation(
             "stampede",
             &persona.public_key(),
-            &runtime.pubkey(),
+            &nostr::PublicKey::from_byte_array(runtime.pubkey().to_bytes()),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
         )
         .sign_with_keys(&persona)
