@@ -47,7 +47,27 @@ cargo test --workspace
 ```
 
 Keys: Esc = Back. Mouse: left button = a finger, right button = a second finger.
-Multiplayer asks for a My Signet sign-in first; solo play, screenshots and tests don't need one.
+
+## Signing in
+
+Only online play needs a My Signet sign-in and its approval: hosting with a room
+code, joining with a code or a link, and Keeps. Solo play, Flock practice, and
+Bluetooth and same Wi-Fi games, hosting and joining, need neither. Screenshots
+and tests don't either.
+
+Someone who isn't signed in plays nearby as a guest. The others see the name
+they typed, marked "not signed in". A guest's phone makes no relay or STUN
+connection for a nearby game.
+
+Who can join a room on a phone:
+
+- **On the same Wi-Fi, anyone.** The room is listed under Nearby and there is no
+  Accept step. The host can remove a player from the lobby.
+- **Over Bluetooth, whoever the host accepts.** The host sees the joiner's
+  verified persona, or the typed name and "not signed in".
+- **By room code or link**, someone signed in and approved, on the same Wi-Fi too.
+
+A nearby game hosted without signing in has no room code and can't be shared.
 
 Phone controller (opt-in): started with `JOYSTICK_PIPE=1`, the desktop game
 reads six-byte samples from stdin, which a companion launcher supplies: four

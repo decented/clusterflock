@@ -6,7 +6,7 @@ Cluster Flock is native Rust with no game engine: a Cargo workspace of a pure si
 
 ## First check
 
-Run `cargo test --workspace`, then `cargo run -p gameflock -- --screen home`. Start a solo run and test a lane change (arrows or WASD, Space to jump). Check the network options separately before inviting a second player: multiplayer asks for a My Signet sign-in, solo play and the tests don't.
+Run `cargo test --workspace`, then `cargo run -p gameflock -- --screen home`. Start a solo run and test a lane change (arrows or WASD, Space to jump). Check the network options separately before inviting a second player: online play (room codes, links, Keeps) asks for a My Signet sign-in; solo, Bluetooth and same Wi-Fi play and the tests don't.
 
 ## Reference
 
