@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "flock-audio"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "log",
  "rodio",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "flock-render"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "flock-session"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bincode",
  "decented-signet",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "gameflock"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "android-activity",
  "android_logger",
