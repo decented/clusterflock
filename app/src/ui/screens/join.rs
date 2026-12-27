@@ -37,7 +37,7 @@ pub const NO_CODE_ON_CLIPBOARD: &str = "No room code on the clipboard.";
 pub fn is_transient(why: &str) -> bool {
     let base = online::friendly_failure(why);
     base == decented_net::FailReason::NoAnswer.to_string() ||
-        [flock_session::net::INVITE_NO_ANSWER, "Code not found", "Couldn't reach the internet meeting points", "Found the host but couldn't connect", "didn't answer over the link", "Network problem"]
+        [flock_session::net::INVITE_NO_ANSWER, flock_session::net::CODE_NO_ANSWER, "Couldn't reach the internet meeting points", "Found the host but couldn't connect", "didn't answer over the link", "Network problem"]
         .iter()
         .any(|m| base.contains(m))
 }
@@ -167,7 +167,7 @@ impl JoinScreen {
 
     /// A failed attempt (screenshots).
     pub fn failed_sample() -> JoinScreen {
-        JoinScreen { code: "KWTQPM".into(), stage: Stage::Failed("Code not found (check the code, or the host may have started).".into()), ..JoinScreen::new() }
+        JoinScreen { code: "KWTQPM".into(), stage: Stage::Failed(flock_session::net::CODE_NO_ANSWER.into()), ..JoinScreen::new() }
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -735,9 +735,18 @@ mod tests {
 
     #[test]
     fn only_passing_trouble_is_retried() {
-        let why = flock_session::net::join_failure_text(&decented_net::FailReason::NoAnswer, decented_net::JoinStage::FindingHost);
-        assert!(is_transient(&why));
-        assert!(is_transient("Code not found (check the code). [Looking up the room]"));
+        use decented_net::{FailReason, JoinStage};
+        use flock_session::net::{join_failure_text_for, CODE_NO_ANSWER, INVITE_NO_ANSWER};
+
+        // Fray's words for a relay refusing the offer (not exported by Fray).
+        let rejected = "A relay rejected a join offer and no host answered. Check that both peers use a relay that accepts Fray room-code events.";
+        for reason in [FailReason::NoAnswer, FailReason::Network(rejected.into())] {
+            for (invite, words) in [(false, CODE_NO_ANSWER), (true, INVITE_NO_ANSWER)] {
+                let why = join_failure_text_for(&reason, JoinStage::FindingHost, invite);
+                assert_eq!(online::friendly_failure(&why), words);
+                assert!(is_transient(&why), "{why}");
+            }
+        }
         assert!(!is_transient("Room full."));
         assert!(!is_transient("The host is running a different version of the game."));
     }

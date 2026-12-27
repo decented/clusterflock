@@ -219,7 +219,7 @@ pub fn describe(target: &JoinTarget) -> String {
 pub fn invite_failure_text(why: &str) -> String {
     const LIKE_NOT_FOUND: [&str; 7] = [
         flock_session::net::INVITE_NO_ANSWER,
-        "Code not found",
+        flock_session::net::CODE_NO_ANSWER,
         "didn't let us in",
         "didn't answer over the link",
         "That's taking too long",
@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn an_unreachable_keep_is_never_called_a_missing_code() {
         for why in [
-            "Code not found (check the code, or the host may have started).",
+            flock_session::net::CODE_NO_ANSWER,
             flock_session::net::INVITE_NO_ANSWER,
             flock_session::net::INVITE_NOT_ADMITTED,
             "The host didn't let us in (the code may be out of date).",
@@ -534,7 +534,7 @@ mod tests {
         ] {
             let text = invite_failure_text(why);
             assert_eq!(text, UNREACHABLE, "{why}");
-            assert!(!text.contains("Code not found"));
+            assert!(!text.contains(flock_session::net::CODE_NO_ANSWER));
         }
         assert_eq!(invite_failure_text("Sign in with My Signet to play."), "Sign in with My Signet to play.");
         assert_eq!(invite_failure_text("Room full. Ask the host to make space, or start your own game."), "Room full. Ask the host to make space, or start your own game.");
