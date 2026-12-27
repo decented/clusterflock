@@ -829,4 +829,205 @@ mod flow {
             assert_eq!(b.top(), "join");
         }
     }
+
+    // ─── every way out of a room ────────────────────────────────────────────
+
+    use crate::ui::screens::{home::HomeScreen, nearby::NearbyScreen, settings::SettingsScreen, Transition};
+
+    impl Phone {
+        fn push(&mut self, s: Box<dyn Screen>) {
+            self.e.router.apply(Transition::Push(s));
+            self.settle();
+        }
+
+        fn back(&mut self) {
+            self.e.request_back();
+            self.frame();
+        }
+
+        /// The room is closed and the player is on the menu, from where Back
+        /// still goes on down to the first screen.
+        fn is_out(&mut self, route: &str) {
+            self.settle();
+            assert!(self.stash.is_none(), "{route}: the room is still open under {:?}", self.names());
+            assert_eq!(self.top(), "multiplayer", "{route}: {:?}", self.names());
+            while self.names().len() > 1 {
+                let below = self.names().len() - 1;
+                self.back();
+                self.settle();
+                assert_eq!(self.names().len(), below, "{route}: Back is stuck on {:?}", self.names());
+            }
+            assert!(self.stash.is_none(), "{route}");
+        }
+
+        /// The host adds a bot and starts.
+        fn start_with_a_bot(&mut self) {
+            self.stash.as_mut().expect("hosting").add_bot();
+            self.settle();
+            self.click("lobby-start");
+            self.run_until_top("run");
+            self.settle();
+            assert!(running(self), "{:?}", self.names());
+        }
+
+        fn run_until_top(&mut self, top: &str) {
+            let until = Instant::now() + Duration::from_secs(20);
+            while self.top() != top {
+                assert!(Instant::now() < until, "never on {top}: {:?}", self.names());
+                self.frame();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+
+    /// Every way a signed-out player comes to host a nearby room.
+    const ROUTES: [&str; 6] = ["menu", "sign-in page", "settings", "settings, Bluetooth", "Nearby alone", "Bluetooth alone"];
+
+    /// In the lobby of a nearby room, come to by `route`.
+    fn hosting_by(route: &str) -> Phone {
+        quiet_nearby_seam("ways-out");
+        let first: Box<dyn Screen> = match route {
+            "Nearby alone" => Box::new(NearbyScreen::listing(Vec::new())),
+            "Bluetooth alone" => Box::new(BluetoothScreen::host_tab()),
+            _ => Box::new(HomeScreen::new()),
+        };
+        seam::SEAM.with(|s| s.borrow_mut().radio = Some(Arc::new(FakeBle::new(FakeAir::new())) as Arc<dyn Ble>));
+        let mut a = Phone::signed_out("Ann-out", first);
+        a.settle();
+        match route {
+            "menu" => {
+                a.push(Box::new(MultiplayerScreen::new()));
+                a.click("mp-2");
+            }
+            "sign-in page" => {
+                a.push(Box::new(MultiplayerScreen::new()));
+                a.click("mp-0");
+                a.settle();
+                a.click("signet-nearby");
+            }
+            "settings" | "settings, Bluetooth" => {
+                a.push(Box::new(SettingsScreen::new()));
+                a.click("set-account");
+                a.settle();
+                a.click("signet-nearby");
+            }
+            _ => {}
+        }
+        a.settle();
+        if route.ends_with("Bluetooth") {
+            a.click("nearby-bluetooth");
+            a.settle();
+            a.e.router.apply(Transition::Replace(Box::new(BluetoothScreen::host_tab())));
+            a.settle();
+        }
+        let bluetooth = a.top() == "bluetooth";
+        a.click(if bluetooth { "bt-host" } else { "nearby-host" });
+        a.settle();
+        assert_eq!(a.top(), "lobby", "{route}: {:?}", a.names());
+        assert!(a.s().is_host());
+        a
+    }
+
+    #[test]
+    fn backing_out_of_a_lobby_closes_the_room_and_lands_on_the_menu_by_every_route() {
+        let _slot = slot_lock();
+        for route in ROUTES {
+            let mut a = hosting_by(route);
+            a.back();
+            assert_eq!(a.toast().as_deref(), Some("Room closed"), "{route}");
+            a.is_out(route);
+        }
+    }
+
+    #[test]
+    fn leaving_a_match_closes_the_room_and_lands_on_the_menu_by_every_route() {
+        let _slot = slot_lock();
+        for route in ROUTES {
+            let mut a = hosting_by(route);
+            a.start_with_a_bot();
+            a.back();
+            assert!(running(&a), "the first Back only asks");
+            a.back();
+            assert!(a.stash.is_none(), "{route}: closed at once, not when some other screen notices");
+            a.is_out(route);
+        }
+    }
+
+    #[test]
+    fn leaving_the_results_closes_the_room_and_lands_on_the_menu() {
+        let _slot = slot_lock();
+        for button in [false, true] {
+            let mut a = hosting_by("settings");
+            a.start_with_a_bot();
+            let until = Instant::now() + Duration::from_secs(20);
+            while !a.s().me().view().is_some_and(|v| v.phase == Phase::Running) {
+                assert!(Instant::now() < until);
+                a.frame();
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let ids: Vec<PlayerId> = a.s().me().view().unwrap().names.iter().map(|n| n.0).collect();
+            let w = a.stash.as_mut().unwrap().host.as_mut().unwrap().world_mut().expect("the match runs");
+            ids.iter().for_each(|id| w.force_eliminate(*id));
+            a.run_until_top("results");
+            a.settle();
+            if button {
+                a.click("results-leave");
+            } else {
+                a.back();
+            }
+            a.is_out("results");
+        }
+    }
+
+    /// The session is closed by something other than its screen (the approval
+    /// ending does this), in the lobby, in a match, and before the lobby was up.
+    #[test]
+    fn a_session_closed_elsewhere_leaves_none_of_its_screens_up() {
+        let _slot = slot_lock();
+        for in_match in [false, true] {
+            let mut a = hosting_by("settings");
+            if in_match {
+                a.start_with_a_bot();
+            }
+            a.stash = None;
+            a.e.svc.toast = None;
+            a.frame();
+            assert_eq!(a.toast(), None, "whoever closed it says why");
+            a.is_out("closed elsewhere");
+        }
+        let mut a = Phone::signed_out("Ann-late", Box::new(HomeScreen::new()));
+        a.push(Box::new(LobbyScreen::new()));
+        a.is_out("closed before the lobby was up");
+    }
+
+    /// A joiner whose host goes, in the lobby and mid-match, with no menu below.
+    #[test]
+    fn a_joiner_whose_host_leaves_lands_on_the_menu_with_the_reason() {
+        let _slot = slot_lock();
+        for in_match in [false, true] {
+            let hub = LoopbackHub::new(LoopClock::real(), 7);
+            let (host, me) = host_with_local_player(Some(Box::new(hub.host())), HostConfig::new(5), "Ann", 0);
+            let mut a = Phone::new("Ann-goes", Box::new(LobbyScreen::new()));
+            a.stash = Some(OnlineSession::wrap(me, Some(host), None, JoinedBy::Host));
+            let link = hub.connect_as(LoopbackConfig::PERFECT, LinkPath::Lan, None);
+            let mut b = Phone::signed_out("Bo-stays", Box::new(SettingsScreen::new()));
+            b.stash = Some(OnlineSession::wrap(ClientSession::new(Box::new(link), "Bo", 1), None, None, JoinedBy::Nearby));
+            b.e.router.apply(Transition::Push(Box::new(crate::ui::screens::join::JoinScreen::connecting(crate::ui::screens::online_common::Door::Nearby, "A room"))));
+            assert!(run_until(&mut a, &mut b, 15, |a, b| b.top() == "lobby" && a.s().lobby().is_some_and(|l| l.seats.len() == 2)));
+            both_settle(&mut a, &mut b);
+            assert_eq!(b.names(), ["settings", "lobby"]);
+            if in_match {
+                a.click("lobby-start");
+                assert!(run_until(&mut a, &mut b, 20, |a, b| running(a) && running(b)));
+                both_settle(&mut a, &mut b);
+                a.back();
+            }
+            a.back();
+            assert!(a.stash.is_none());
+            assert!(run_until(&mut a, &mut b, 5, |_, b| b.stash.is_none()), "in a match: {in_match}: {:?}", b.names());
+            assert_eq!(b.toast().as_deref(), Some("The host left the game."));
+            b.is_out("host left");
+            a.is_out("host leaving");
+        }
+    }
 }

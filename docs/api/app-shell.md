@@ -50,7 +50,10 @@ pub enum Transition { None, Push(Box<dyn Screen>), Replace(Box<dyn Screen>), Cut
 
 Push/Replace/Pop/PopTo fade through the background colour (0.14 s out, 0.22 s
 in); input is held back (`ctx.touches` empty) during the fade-out. `Cut` swaps
-at once. `Pop` on the first screen quits: on Android that is `moveTaskToBack`
+at once. `PopTo` a screen the stack does not hold opens a new one: the
+multiplayer menu in place of the screen on top, Home in place of the whole
+stack. A screen that shows a room leaves it through `online_flow::leave_to_menu`,
+which closes the room first. `Pop` on the first screen quits: on Android that is `moveTaskToBack`
 (the loop keeps running), on desktop the window closes.
 
 `Ctx` (built by the engine each call): `dt`, `time`, `viewport`

@@ -106,6 +106,13 @@ impl Account {
         self.link_ready = false;
         self.open_link = false;
         self.message = "Cancelled. You can try again.".into();
+        self.close_if_signed_out();
+    }
+
+    /// Nobody is signed in and nothing is being asked: close My Signet, and its
+    /// relay connection with it. The next sign-in opens it again.
+    fn close_if_signed_out(&mut self) {
+        if !self.busy() && !self.signed_in() { self.signet = None; }
     }
 
     pub fn sign_out(&mut self) {
@@ -150,6 +157,7 @@ impl Account {
                 }
                 SignInEvent::Failed { reason } => {
                     self.login = None; self.link_ready = false; self.message = reason;
+                    self.close_if_signed_out();
                 }
             }
         }
@@ -286,6 +294,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Cancelled with nobody signed in: My Signet is closed, its relay
+    /// connection with it, as at launch.
+    #[test]
+    fn a_cancelled_sign_in_closes_the_connection() {
+        let dir = std::env::temp_dir().join(format!("gameflock-signet-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut account = Account::open(&dir);
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let net = Arc::new(FakeNetwork::new());
+        let mut cfg = config(&dir);
+        cfg.relays = vec![RELAY.into()]; cfg.signin_relays = vec![RELAY.into()];
+        account.signet = Some(Signet::with_connector(cfg, signet_keys(&identity), net.clone()));
+        let mut platform = RecordingPlatform::default();
+        account.sign_in();
+        wait(&mut account, &mut platform, |_, p| !p.opened.is_empty());
+        assert!(net.hub(RELAY).open_subscriptions() > 0 && Arc::strong_count(&net) > 1);
+        account.cancel();
+        assert!(account.signet.is_none() && !account.busy());
+        // The connector is the last thing a Signet lets go of.
+        wait(&mut account, &mut platform, |_, _| net.hub(RELAY).open_subscriptions() == 0 && Arc::strong_count(&net) == 1);
+        assert_eq!(account.message, "Cancelled. You can try again.");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn dependant_login_does_not_allow_online_until_a_signed_approval_and_survives_restart() {
         let dir = std::env::temp_dir().join(format!("gameflock-signet-flow-{}", std::process::id()));
@@ -314,6 +346,9 @@ mod tests {
         wait(&mut account, &mut platform, |a, _| !a.busy());
         assert!(!account.online_allowed());
         assert!(account.signed_in());
+        account.ask_online();
+        account.cancel();
+        assert!(account.signed_in() && !account.busy(), "cancelling a question is not signing out");
         account.ask_online();
         wait(&mut account, &mut platform, |_, p| p.opened.len() >= 3);
         response(&net, &persona, &platform.opened[2], true, true);

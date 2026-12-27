@@ -99,7 +99,9 @@ pub enum Transition {
     Cut(Box<dyn Screen>),
     /// Go back one screen. On the first screen this quits (Android: to the background).
     Pop,
-    /// Pop screens until the one with this `name()` is on top.
+    /// Pop screens until the one with this `name()` is on top. If the stack has
+    /// none, a new one takes the place of the screen on top ("home": of every
+    /// screen), so this never leaves the player where they were.
     PopTo(&'static str),
     /// Leave the app.
     Quit,
@@ -361,6 +363,11 @@ impl Router {
                     while self.stack.len() > 1 && self.stack.last().is_some_and(|s| s.name() != name) {
                         self.stack.pop();
                     }
+                } else if name == online_flow::MENU {
+                    self.stack.pop();
+                    self.stack.push(Box::new(multiplayer::MultiplayerScreen::new()));
+                } else {
+                    self.stack = vec![Box::new(home::HomeScreen::new())];
                 }
             }
             Transition::None | Transition::Quit => {}
@@ -415,6 +422,31 @@ mod tests {
         r.apply(Transition::Replace(Box::new(Named("e"))));
         settle(&mut r);
         assert_eq!(r.names(), ["e"]);
+    }
+
+    /// A target that is not in the stack never leaves the player on the screen
+    /// they were leaving.
+    #[test]
+    fn pop_to_a_screen_the_stack_does_not_hold_opens_it() {
+        let stack = |names: &[&'static str]| {
+            let mut r = Router::new(Box::new(Named(names[0])));
+            for n in &names[1..] {
+                r.apply(Transition::Push(Box::new(Named(n))));
+                settle(&mut r);
+            }
+            r
+        };
+        for (names, to, want) in [
+            (&["home", "settings", "lobby"][..], online_flow::MENU, &["home", "settings", "multiplayer"][..]),
+            (&["lobby"], online_flow::MENU, &["multiplayer"]),
+            (&["home", "multiplayer", "lobby"], online_flow::MENU, &["home", "multiplayer"]),
+            (&["practice", "run"], "home", &["home"]),
+        ] {
+            let mut r = stack(names);
+            r.apply(Transition::PopTo(to));
+            settle(&mut r);
+            assert_eq!(r.names(), want, "{names:?}");
+        }
     }
 
     #[test]

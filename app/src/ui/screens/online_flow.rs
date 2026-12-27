@@ -164,13 +164,31 @@ pub fn start_bluetooth(s: &mut OnlineSession, colour: u8) -> Result<(), String> 
     s.start_bluetooth_with(radio(), colour)
 }
 
-/// Back to the multiplayer menu: leave the room, say why.
+/// Back to the multiplayer menu: leave the room, say why. The one way out of a
+/// room for every screen that shows one (lobby, match, results), whatever is
+/// below it: `PopTo` opens the menu where the stack has none.
 pub fn leave_to_menu(ctx: &mut Ctx, why: Option<&str>) -> Transition {
     online::leave();
     if let Some(w) = why {
         ctx.say(w);
     }
     Transition::PopTo(MENU)
+}
+
+/// The player pressed Back in a room.
+pub fn leave_by_choice(ctx: &mut Ctx) -> Transition {
+    let host = online::with(|s| s.is_host()).unwrap_or(false);
+    leave_to_menu(ctx, host.then_some("Room closed"))
+}
+
+/// The match's way out when the room is gone: the link is dead, or the session
+/// was closed elsewhere (whoever did that said why).
+pub fn leave_if_ended(ctx: &mut Ctx) -> Option<Transition> {
+    match online::with(|s| s.dead_reason()) {
+        Some(None) => None,
+        Some(Some(why)) => Some(leave_to_menu(ctx, Some(&why))),
+        None => Some(leave_to_menu(ctx, None)),
+    }
 }
 
 // ─── hand-off to the match ──────────────────────────────────────────────────
@@ -212,9 +230,9 @@ impl RunDriver for SlotDriver {
 /// results screen for the run screen on the online session.
 ///
 /// HOOK: `RunScreen::online(driver, on_over)` is the gameplay code's
-/// constructor. Leaving mid-match (its Back pressed twice) only pops; the
-/// multiplayer menu leaves the room when it shows up again, so the session
-/// never outlives its screens.
+/// constructor. Leaving mid-match (its Back pressed twice) goes through
+/// [`leave_by_choice`], and a room that ends mid-match through
+/// [`leave_if_ended`], so the session never outlives its screens.
 pub fn start_run() -> Transition {
     Transition::Replace(Box::new(RunScreen::online(
         Box::new(SlotDriver::default()),
@@ -237,7 +255,9 @@ pub fn show_results() -> Transition {
 
 /// What a frame of the session said, for the lobby and the results.
 pub enum Next {
-    Dead(String),
+    /// The room is over; why, unless the session was closed elsewhere (whoever
+    /// did that said why).
+    Dead(Option<String>),
     Run,
     Results,
     Lobby,
@@ -249,7 +269,7 @@ pub fn pump(input: InputFrame) -> Next {
     online::with(|s| {
         s.pump(input);
         if let Some(why) = s.dead_reason() {
-            return Next::Dead(why);
+            return Next::Dead(Some(why));
         }
         match s.phase() {
             ClientPhase::Running if s.me().view().is_some() => Next::Run,
@@ -258,7 +278,7 @@ pub fn pump(input: InputFrame) -> Next {
             _ => Next::Stay,
         }
     })
-    .unwrap_or_else(|| Next::Dead("The game ended.".into()))
+    .unwrap_or(Next::Dead(None))
 }
 
 // ─── the online results ─────────────────────────────────────────────────────
@@ -305,7 +325,7 @@ impl Screen for OnlineResults {
     }
     fn update(&mut self, ctx: &mut Ctx) -> Transition {
         match pump(InputFrame::default()) {
-            Next::Dead(why) => return leave_to_menu(ctx, Some(&why)),
+            Next::Dead(why) => return leave_to_menu(ctx, why.as_deref()),
             Next::Run => return start_run(),
             Next::Lobby => return Transition::Replace(Box::new(super::lobby::LobbyScreen::new())),
             Next::Results | Next::Stay => {}

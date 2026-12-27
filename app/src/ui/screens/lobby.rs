@@ -131,8 +131,6 @@ pub struct LobbyScreen {
     /// Seconds since the last Copy / Share tap (the button says "Copied").
     copied: f32,
     copied_link: bool,
-    /// The slot held a session at some point (it is gone now: leave).
-    had_session: bool,
     /// The host wants the Bluetooth door open.
     bt_want: bool,
     bt_err: Option<String>,
@@ -160,7 +158,6 @@ impl LobbyScreen {
             force_guest: false,
             copied: 99.0,
             copied_link: false,
-            had_session: false,
             bt_want: false,
             bt_err: None,
             asked_permission: false,
@@ -390,14 +387,9 @@ impl Screen for LobbyScreen {
             return Transition::None;
         }
         if !online::is_some() {
-            if self.had_session {
-                // The room is gone (left elsewhere): nothing to show.
-                self.had_session = false;
-                return Transition::PopTo(online_flow::MENU);
-            }
-            return Transition::None;
+            // The room is gone (closed elsewhere, perhaps before this screen was up): nothing to show.
+            return self.leave(ctx, None);
         }
-        self.had_session = true;
         // A join link while in a room is ignored (leave first); drop it.
         let _ = online_flow::take_join();
         // The Bluetooth door, for the host.
@@ -420,7 +412,7 @@ impl Screen for LobbyScreen {
             }
         }
         match next {
-            Next::Dead(why) => self.leave(ctx, Some(&why)),
+            Next::Dead(why) => self.leave(ctx, why.as_deref()),
             Next::Run => online_flow::start_run(),
             Next::Results => online_flow::show_results(),
             Next::Lobby | Next::Stay => Transition::None,
@@ -429,8 +421,7 @@ impl Screen for LobbyScreen {
 
     fn back(&mut self, ctx: &mut Ctx) -> Transition {
         feedback::back(ctx);
-        let host = online::with(|s| s.is_host()).unwrap_or(false);
-        self.leave(ctx, if host { Some("Room closed") } else { None })
+        online_flow::leave_by_choice(ctx)
     }
 
     fn draw(&mut self, ctx: &mut Ctx, ui: &egui::Context) -> Transition {
