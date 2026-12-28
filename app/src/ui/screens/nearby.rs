@@ -1,9 +1,13 @@
 //! Nearby games: rooms heard on this Wi-Fi's beacon, live. Tap one to join it
-//! directly (no internet needed). Bluetooth games have their own page
+//! directly (no internet needed), or host one for this Wi-Fi. Neither needs a
+//! sign-in: a player without one is a guest, known by the name they typed.
+//! There is no Accept step on this door, so the page says so. Bluetooth games have their own page
 //! (`bluetooth.rs`), one tap away at the foot.
 
 use super::bluetooth::BluetoothScreen;
 use super::join::JoinScreen;
+use super::lobby::LobbyScreen;
+use super::name_pad::NamePad;
 use super::online_common::{self, Door};
 use super::online_flow;
 use super::{common, Ctx, Screen, Transition};
@@ -14,6 +18,7 @@ use crate::ui::widgets::{self, Btn, S2, S3};
 use crate::ui::{feedback, theme};
 use egui::{pos2, vec2, Align2, Rect, Stroke};
 use flock_session::net::{LanBrowser, LanRoom};
+use flock_session::proto::MAX_SEATS;
 
 pub struct NearbyScreen {
     browser: Option<LanBrowser>,
@@ -24,6 +29,9 @@ pub struct NearbyScreen {
     locked: bool,
     /// Screenshots: show `rooms` and never open a browser.
     sample: bool,
+    /// Screenshots: as a player who is not signed in sees it.
+    force_guest: bool,
+    pad: Option<NamePad>,
     t: f32,
     scroll: f32,
 }
@@ -36,7 +44,7 @@ impl Default for NearbyScreen {
 
 impl NearbyScreen {
     pub fn new() -> NearbyScreen {
-        NearbyScreen { browser: None, rooms: Vec::new(), started: false, listening: true, locked: false, sample: false, t: 0.0, scroll: 0.0 }
+        NearbyScreen { browser: None, rooms: Vec::new(), started: false, listening: true, locked: false, sample: false, force_guest: false, pad: None, t: 0.0, scroll: 0.0 }
     }
 
     /// A fixed list (screenshots).
@@ -60,6 +68,22 @@ impl NearbyScreen {
     /// Nothing nearby yet (screenshots).
     pub fn empty_sample() -> NearbyScreen {
         NearbyScreen { started: true, sample: true, ..NearbyScreen::new() }
+    }
+
+    /// The rooms given, joined for real, with no browser (tests).
+    #[cfg(test)]
+    pub fn listing(rooms: Vec<LanRoom>) -> NearbyScreen {
+        NearbyScreen { rooms, started: true, ..NearbyScreen::new() }
+    }
+
+    /// [`Self::sample`] for a player who is not signed in (screenshots).
+    pub fn guest_sample() -> NearbyScreen {
+        NearbyScreen { force_guest: true, ..NearbyScreen::sample() }
+    }
+
+    /// [`Self::empty_sample`] for a player who is not signed in (screenshots).
+    pub fn guest_empty_sample() -> NearbyScreen {
+        NearbyScreen { force_guest: true, ..NearbyScreen::empty_sample() }
     }
 
     fn stop(&mut self, ctx: &mut Ctx) {
@@ -114,6 +138,9 @@ impl Screen for NearbyScreen {
 
     fn back(&mut self, ctx: &mut Ctx) -> Transition {
         feedback::back(ctx);
+        if self.pad.take().is_some() {
+            return Transition::None;
+        }
         self.stop(ctx);
         Transition::Pop
     }
@@ -125,7 +152,11 @@ impl Screen for NearbyScreen {
         let listening = self.listening;
         let bt_here = !matches!(online_flow::radio().state(), crate::platform::ble::BleState::Unsupported) || self.sample;
         let mut join: Option<usize> = None;
-        let (mut leave, mut by_code, mut bluetooth) = (false, false, false);
+        let (mut leave, mut by_code, mut bluetooth, mut host, mut rename) = (false, false, false, false, false);
+        let guest = self.force_guest || super::account::is_guest(ctx);
+        let name = ctx.profile.play_name().to_string();
+        let mut pad = self.pad.take();
+        let pad_open = pad.is_some();
         let mut scroll = self.scroll;
         common::page(ctx.viewport.screen, tm, ui, 0.6, |ui, _| {
             let hd = widgets::header(ui, safe, "Nearby games", widgets::enter(t, 0));
@@ -134,9 +165,10 @@ impl Screen for NearbyScreen {
             }
             let body = hd.body;
             let p = ui.painter().clone();
-            let foot_h = 50.0;
-            let foot_rows = if bt_here { 2.0 } else { 1.0 };
-            let foot_total = foot_h * foot_rows + S2 * (foot_rows - 1.0);
+            let foot_h = 48.0;
+            let foot_rows = if guest { 3.0 } else { 2.0 };
+            let note_h = 20.0;
+            let foot_total = foot_h * foot_rows + S2 * (foot_rows - 1.0) + note_h;
             let list = Rect::from_min_max(body.min, pos2(body.right(), body.bottom() - foot_total - S3));
             let row_h = 66.0;
             let gap = S2;
@@ -152,9 +184,9 @@ impl Screen for NearbyScreen {
                 icons::draw(&p, Icon::Nearby, c, 34.0, theme::SAND);
                 let tx = card.left() + 112.0;
                 let (head, sub) = if listening {
-                    ("Looking for games\u{2026}", "Both phones need to be on the same Wi-Fi. Ask a friend to open Host a game.")
+                    ("Looking for games\u{2026}", "Both phones need to be on the same Wi-Fi. One hosts a nearby game, the other finds it here.")
                 } else {
-                    ("Can't listen on this network", "Something else is using the Nearby port, or Wi-Fi is off. Try Join with code instead.")
+                    ("Can't listen on this network", "Something else is using the Nearby port, or Wi-Fi is off. Try Bluetooth instead.")
                 };
                 let size = art::fit_size(&p, head, theme::title, 22.0, card.right() - tx - 14.0);
                 p.text(pos2(tx, card.top() + 48.0), Align2::LEFT_CENTER, head, theme::title(size), theme::TEXT);
@@ -176,21 +208,24 @@ impl Screen for NearbyScreen {
                     let e = widgets::enter(t, 1 + i);
                     widgets::staged(ui, e, vec2(0.0, 28.0), |ui, off| {
                         let r = r.translate(off);
-                        let full = room.player_count >= room.max_players;
+                        // Everyone linked over Wi-Fi, even who has yet to say Hello, and nobody on
+                        // Bluetooth. So it never means "full": a full room is still listed, and its
+                        // host tells whoever tries.
+                        let seats = room.max_players.min(MAX_SEATS as u8);
                         let resp = ui.interact(r.intersect(list), egui::Id::new(("nearby-row", i)), egui::Sense::click());
                         let (scale, _) = widgets::press_fx(ui, egui::Id::new(("nearby-row", i)), &resp);
                         let rr = Rect::from_center_size(r.center(), r.size() * scale);
                         widgets::panel(&clip, rr, 18.0);
                         icons::draw(&clip, Icon::Nearby, pos2(rr.left() + 30.0, rr.center().y), 28.0, theme::SAND);
-                        let name_size = art::fit_size(&clip, &room.name, theme::title, 20.0, rr.width() - 200.0);
-                        clip.text(pos2(rr.left() + 58.0, rr.center().y - 11.0), Align2::LEFT_CENTER, &room.name, theme::title(name_size), theme::TEXT);
-                        clip.text(pos2(rr.left() + 58.0, rr.center().y + 13.0), Align2::LEFT_CENTER, format!("{}  \u{b7}  {}", online::spaced_code(&room.code), room.addr.ip()), theme::ui_medium(11.5), theme::TEXT_DIM);
-                        let count = format!("{}/{}", room.player_count, room.max_players);
-                        clip.text(pos2(rr.right() - 96.0, rr.center().y - 6.0), Align2::RIGHT_CENTER, count, theme::numbers(21.0), if full { theme::LASER } else { theme::GOLD });
+                        let name = online::plain_name(&room.name);
+                        let name_size = art::fit_size(&clip, &name, theme::title, 20.0, rr.width() - 200.0);
+                        clip.text(pos2(rr.left() + 58.0, rr.center().y - 11.0), Align2::LEFT_CENTER, name, theme::title(name_size), theme::TEXT);
+                        clip.text(pos2(rr.left() + 58.0, rr.center().y + 13.0), Align2::LEFT_CENTER, format!("Same Wi-Fi  \u{b7}  {}", room.addr.ip()), theme::ui_medium(11.5), theme::TEXT_DIM);
+                        let count = format!("{}/{seats}", room.player_count.min(seats));
+                        clip.text(pos2(rr.right() - 96.0, rr.center().y - 6.0), Align2::RIGHT_CENTER, count, theme::numbers(21.0), theme::GOLD);
                         clip.text(pos2(rr.right() - 96.0, rr.center().y + 14.0), Align2::RIGHT_CENTER, "flockers", theme::ui_medium(9.5), theme::TEXT_DIM);
                         let jb = Rect::from_center_size(pos2(rr.right() - 50.0, rr.center().y), vec2(74.0, 38.0));
-                        let b = if full { Btn::new("Full").enabled(false) } else { Btn::primary("Join") };
-                        if widgets::button(ui, jb, &format!("nearby-join-{i}"), &b.size(17.0)).clicked() || (resp.clicked() && !full) {
+                        if widgets::button(ui, jb, &format!("nearby-join-{i}"), &Btn::primary("Join").size(17.0)).clicked() || resp.clicked() {
                             join = Some(i);
                         }
                     });
@@ -198,19 +233,54 @@ impl Screen for NearbyScreen {
             }
             // ── the foot ──
             let fy = body.bottom() - foot_total;
-            if widgets::button(ui, Rect::from_min_size(pos2(body.left(), fy), vec2(body.width(), foot_h)), "nearby-code", &Btn::new("Join with code").icon(Icon::Join).size(17.0)).clicked() {
-                by_code = true;
+            let mut y = fy;
+            if widgets::button(ui, Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), foot_h)), "nearby-host", &Btn::primary("Host a nearby game").icon(Icon::Host).size(18.0)).clicked() {
+                host = true;
             }
-            if bt_here && widgets::button(ui, Rect::from_min_size(pos2(body.left(), fy + foot_h + S2), vec2(body.width(), foot_h)), "nearby-bluetooth", &Btn::ghost("Bluetooth games").size(16.0)).clicked() {
+            y += foot_h;
+            p.text(pos2(body.center().x, y + note_h / 2.0 + 1.0), Align2::CENTER_CENTER, "Anyone on the same Wi-Fi can join it.", theme::ui_medium(12.0), theme::TEXT);
+            y += note_h + S2;
+            let half = if bt_here { (body.width() - S2) / 2.0 } else { body.width() };
+            if bt_here && widgets::button(ui, Rect::from_min_size(pos2(body.left(), y), vec2(half, foot_h)), "nearby-bluetooth", &Btn::new("Bluetooth").size(16.0)).clicked() {
                 bluetooth = true;
             }
-            if bt_here {
-                online_common::bluetooth_glyph(&p, pos2(body.left() + 28.0, fy + foot_h + S2 + foot_h / 2.0), 22.0, theme::SAND);
+            if widgets::button(ui, Rect::from_min_size(pos2(body.right() - half, y), vec2(half, foot_h)), "nearby-code", &Btn::ghost("Join with code").size(16.0)).clicked() {
+                by_code = true;
             }
+            y += foot_h + S2;
+            if guest {
+                rename = online_common::name_row(ui, Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), foot_h)), "nearby-name", &name);
+            }
+            online_common::run_name_pad(&mut pad, ctx, ui);
         });
         self.scroll = scroll;
+        self.pad = pad;
+        if pad_open {
+            return Transition::None;
+        }
+        if rename {
+            feedback::tap(ctx);
+            self.pad = Some(NamePad::new(&ctx.profile.name));
+        }
         if leave {
             return self.back(ctx);
+        }
+        if host {
+            feedback::select(ctx);
+            if self.sample {
+                ctx.say("This is a preview.");
+                return Transition::None;
+            }
+            // Our own beacon would otherwise be in our own list.
+            self.stop(ctx);
+            match online_flow::open_host_nearby(ctx) {
+                Ok(()) => return Transition::Replace(Box::new(LobbyScreen::new())),
+                Err(e) => {
+                    ctx.say(e);
+                    self.started = false;
+                }
+            }
+            return Transition::None;
         }
         if by_code {
             feedback::select(ctx);
@@ -225,13 +295,10 @@ impl Screen for NearbyScreen {
         if let Some(i) = join {
             if let Some(room) = rooms.get(i) {
                 feedback::select(ctx);
-                if let Some(gate) = super::account::gate(ctx) {
-                    return gate;
-                }
                 match online_flow::open_nearby(ctx, room) {
                     Ok(()) => {
                         self.stop(ctx);
-                        return Transition::Replace(Box::new(JoinScreen::connecting(Door::Nearby, &room.name)));
+                        return Transition::Replace(Box::new(JoinScreen::connecting(Door::Nearby, &online::plain_name(&room.name))));
                     }
                     Err(e) => ctx.say(e),
                 }

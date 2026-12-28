@@ -1,20 +1,21 @@
 //! Settings: name (an in-game keypad, no OS text field), graphics, volumes,
 //! haptics and left-handed. Changes apply live and are saved when the finger
-//! lifts. With a My Signet account the first row opens the account page instead
-//! of the keypad.
+//! lifts. The name is the one others see in Bluetooth and same Wi-Fi games
+//! while not signed in; the My Signet row below it is for online play.
 //!
 //! Below the panel are the UPDATES and MORE GAMES cards (`settings_cards.rs`),
 //! ported from Stampede's Settings. Stampede's relay list card was dropped with the
 //! fork. FLOCK-TODO(session): bring a relay card back if multiplayer needs one.
 
 use super::common;
+use super::name_pad::NamePad;
 use super::settings_cards::{self, CardAction};
 use super::{Ctx, Screen, Transition};
-use crate::platform::data_dir::{Quality, NAME_MAX};
-use crate::ui::art::{ease_out_back, ease_out_cubic, phase, rgba};
+use crate::platform::data_dir::Quality;
+use crate::ui::art::rgba;
 use crate::ui::icons::Icon;
 use crate::ui::widgets::{self, Btn, Seg};
-use crate::ui::{art, feedback, theme};
+use crate::ui::{feedback, theme};
 use egui::{pos2, vec2, Align2, Color32, Rect, Stroke};
 
 /// Gap between the panel and the cards below it.
@@ -32,7 +33,7 @@ enum Demo {
 
 pub struct SettingsScreen {
     t: f32,
-    keypad: Option<Keypad>,
+    keypad: Option<NamePad>,
     dirty: bool,
     /// Taps on the version line (7 opens the debug panel).
     version_taps: u8,
@@ -43,33 +44,6 @@ pub struct SettingsScreen {
     demo: Demo,
     /// The first frame ran (staged state is set up once).
     started: bool,
-}
-
-struct Keypad {
-    buf: String,
-    shift: bool,
-    /// Seconds open.
-    age: f32,
-}
-
-impl Keypad {
-    fn new(name: &str) -> Keypad {
-        Keypad { buf: name.to_string(), shift: name.is_empty(), age: 0.0 }
-    }
-
-    fn press(&mut self, c: char) {
-        if self.buf.chars().count() < NAME_MAX {
-            self.buf.push(if self.shift { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() });
-            self.shift = self.buf.ends_with(' ');
-        }
-    }
-
-    fn backspace(&mut self) {
-        self.buf.pop();
-        if self.buf.is_empty() || self.buf.ends_with(' ') {
-            self.shift = true;
-        }
-    }
 }
 
 impl Default for SettingsScreen {
@@ -103,7 +77,7 @@ impl SettingsScreen {
     /// The name keypad open (screenshots).
     pub fn keypad_sample() -> SettingsScreen {
         let mut s = SettingsScreen::new();
-        s.keypad = Some(Keypad { buf: "Fluffy".into(), shift: false, age: 1.0 });
+        s.keypad = Some(NamePad::sample());
         s
     }
 }
@@ -158,7 +132,7 @@ impl Screen for SettingsScreen {
         #[cfg(target_os = "android")]
         let _ = first;
         if let Some(k) = self.keypad.as_mut() {
-            k.age += ctx.dt;
+            k.tick(ctx.dt);
         }
         // save once the finger lifts after a change
         if self.dirty && ctx.touches.active().is_empty() {
@@ -205,7 +179,8 @@ impl Screen for SettingsScreen {
             let body_area = hd.body;
             let rh = 44.0;
             let label_w = 118.0;
-            let rows = 8usize;
+            let account_row = usize::from(ctx.account.is_some());
+            let rows = 8 + account_row;
             let panel_h = 20.0 + rows as f32 * (rh + 4.0);
             let drows = 10usize;
             let debug_h = 20.0 + drows as f32 * (rh + 4.0) + 30.0;
@@ -238,19 +213,25 @@ impl Screen for SettingsScreen {
                 let panel_at = panel.translate(off);
                 widgets::panel(&p, panel_at, 20.0);
                 let row = |i: usize, label: &str, sub: Option<&str>| row(&p, i, label, sub).translate(off);
-                // name / account
-                let c = row(0, if ctx.account.is_some() { "My Signet" } else { "Name" }, None);
+                // name
+                let c = row(0, "Name", ctx.account.is_some().then_some("Nearby, signed out"));
                 let name = ctx.profile.name.clone();
                 let b = widgets::button(ui, c.shrink2(vec2(0.0, -2.0)), "set-name", &Btn::new(&name).size(17.0));
-                p.text(pos2(c.right() - 14.0, c.center().y), Align2::RIGHT_CENTER, if ctx.account.is_some() { "account" } else { "edit" }, theme::ui_bold(10.5), theme::TEXT_DIM);
+                p.text(pos2(c.right() - 14.0, c.center().y), Align2::RIGHT_CENTER, "edit", theme::ui_bold(10.5), theme::TEXT_DIM);
                 if b.clicked() && !keypad_open {
                     feedback::tap(ctx);
-                    if ctx.account.is_some() {
+                    keypad = Some(NamePad::new(&ctx.profile.name));
+                }
+                // account
+                if let Some(a) = ctx.account.as_ref() {
+                    let c = row(1, "My Signet", Some("For online play"));
+                    let label = if a.signed_in() { a.name().unwrap_or_else(|| "Signed in".into()) } else { "Sign in".into() };
+                    if widgets::button(ui, c.shrink2(vec2(0.0, -2.0)), "set-account", &Btn::new(&label).size(17.0)).clicked() && !keypad_open {
+                        feedback::tap(ctx);
                         out = Transition::Push(Box::new(super::account::AccountScreen::manage()));
-                    } else {
-                        keypad = Some(Keypad::new(&ctx.profile.name));
                     }
                 }
+                let row = |i: usize, label: &str, sub: Option<&str>| row(i + account_row, label, sub);
                 // graphics
                 let c = row(1, "Graphics", None);
                 let segs = [Seg::new("Low"), Seg::new("Balanced"), Seg::new("High")];
@@ -313,7 +294,7 @@ impl Screen for SettingsScreen {
                     dirty = true;
                 }
                 // first-run tips
-                let c = row(7, "Tips", Some("The swipe hints on your first run"));
+                let c = row(7, "Tips", Some("First-run swipe hints"));
                 let br = Rect::from_min_size(pos2(c.right() - 150.0, c.top() + 2.0), vec2(150.0, c.height() - 4.0));
                 if widgets::button(ui, br, "set-tips", &Btn::new("Show tips again").size(14.0)).clicked() && !keypad_open {
                     feedback::tap(ctx);
@@ -360,14 +341,9 @@ impl Screen for SettingsScreen {
             // ── the keypad (name) ──
             ui.set_clip_rect(screen_rect);
             if let Some(k) = keypad.as_mut() {
-                let mut close = None;
-                draw_keypad(ctx, ui, safe, k, &mut close);
-                match close {
+                match k.draw(ctx, ui, safe) {
                     Some(true) => {
-                        let n = k.buf.trim().to_string();
-                        ctx.profile.name = if n.is_empty() { ctx.profile.fallback_name() } else { n };
-                        dirty = true;
-                        feedback::select(ctx);
+                        k.save(ctx);
                         keypad = None;
                     }
                     Some(false) => {
@@ -391,97 +367,6 @@ impl Screen for SettingsScreen {
         }
         out
     }
-}
-
-/// The modal keypad: the name field, digits, QWERTY, shift, backspace, space, Done.
-fn draw_keypad(ctx: &mut Ctx, ui: &mut egui::Ui, safe: Rect, k: &mut Keypad, close: &mut Option<bool>) {
-    let e = ease_out_back(phase(k.age, 0.0, 0.32)).min(1.04);
-    let p0 = ui.painter().clone();
-    p0.rect_filled(ctx.viewport.screen, 0.0, rgba(6, 2, 14, 0.82 * ease_out_cubic(phase(k.age, 0.0, 0.2))));
-    widgets::staged(ui, phase(k.age, 0.0, 0.2), vec2(0.0, 0.0), |ui, _| {
-        let w = (safe.width() - 16.0).min(640.0);
-        let h = (safe.height() - 16.0).min(340.0);
-        let card = Rect::from_min_size(pos2(safe.center().x - w / 2.0, safe.bottom() - 8.0 - h + (1.0 - e.min(1.0)) * 30.0), vec2(w, h));
-        let p = ui.painter().clone();
-        widgets::panel_solid(&p, card, 22.0);
-        let inner = card.shrink(12.0);
-        // the field
-        let field_h = 48.0;
-        let field = Rect::from_min_size(inner.min, vec2(inner.width() - 96.0, field_h));
-        widgets::well(&p, field, 14.0);
-        let caret_on = (ctx.time * 2.0).fract() < 0.6;
-        let tx = field.left() + 14.0;
-        let max = NAME_MAX;
-        {
-            let name_size = art::fit_size(&p, &k.buf, theme::title, 28.0, field.width() - 66.0);
-            let g = p.layout_no_wrap(k.buf.clone(), theme::title(name_size), theme::TEXT);
-            art::outlined(&p, pos2(tx, field.center().y), Align2::LEFT_CENTER, &k.buf, theme::title(name_size), theme::TEXT, theme::OUTLINE, 2.0, 0.0);
-            if caret_on && k.buf.chars().count() < max {
-                let cx = tx + g.size().x + 3.0;
-                p.rect_filled(Rect::from_center_size(pos2(cx, field.center().y), vec2(3.0, 28.0)), 1.5, theme::ACCENT);
-            }
-        }
-        p.text(pos2(field.right() - 10.0, field.center().y), Align2::RIGHT_CENTER, format!("{}/{}", k.buf.chars().count(), max), theme::ui_bold(11.5), theme::TEXT_DIM);
-        // cancel
-        let cancel = Rect::from_min_size(pos2(inner.right() - 88.0, inner.top()), vec2(88.0, field_h));
-        if widgets::button(ui, cancel, "kp-cancel", &Btn::ghost("Cancel").size(15.0)).clicked() {
-            *close = Some(false);
-        }
-        // keys
-        let rows = ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
-        let gap = if common::Layout::new(safe).portrait { 3.0 } else { 6.0 };
-        let top = inner.top() + field_h + 10.0;
-        let kh = ((inner.bottom() - top) - gap * 4.0) / 5.0;
-        let kw = (inner.width() - gap * 9.0) / 10.0;
-        for (ri, keys) in rows.iter().enumerate() {
-            let n = keys.chars().count();
-            let mut x0 = inner.left() + (inner.width() - (n as f32 * kw + (n as f32 - 1.0) * gap)) / 2.0;
-            if ri == 3 {
-                // shift and backspace flank the last row
-                let side = kw * 1.5;
-                let total = side * 2.0 + n as f32 * kw + (n as f32 + 1.0) * gap;
-                x0 = inner.left() + (inner.width() - total) / 2.0;
-                let y = top + ri as f32 * (kh + gap);
-                let sh = Rect::from_min_size(pos2(x0, y), vec2(side, kh));
-                if widgets::button(ui, sh, "kp-shift", &Btn::new("").icon(Icon::Jump).selected(k.shift)).clicked() {
-                    feedback::tap(ctx);
-                    k.shift = !k.shift;
-                }
-                x0 += side + gap;
-                let bs = Rect::from_min_size(pos2(x0 + n as f32 * (kw + gap), y), vec2(side, kh));
-                if widgets::button(ui, bs, "kp-bs", &Btn::new("").icon(Icon::Backspace)).clicked() {
-                    feedback::tap(ctx);
-                    k.backspace();
-                }
-            }
-            for (ci, c) in keys.chars().enumerate() {
-                let r = Rect::from_min_size(pos2(x0 + ci as f32 * (kw + gap), top + ri as f32 * (kh + gap)), vec2(kw, kh));
-                let shown = if c.is_ascii_digit() || k.shift { c } else { c.to_ascii_lowercase() };
-                if widgets::button(ui, r, &format!("kp-{c}"), &Btn::new(&shown.to_string()).size(21.0)).clicked() {
-                    feedback::tap(ctx);
-                    k.press(c);
-                }
-            }
-        }
-        // space and done
-        let y = top + 4.0 * (kh + gap);
-        let portrait = common::Layout::new(safe).portrait;
-        let done_w = if portrait { inner.width() * 0.30 } else { 190.0 };
-        let space_x = inner.left() + if portrait { 0.0 } else { kw * 1.5 + gap };
-        let space_w = inner.width() - done_w - gap - if portrait { 0.0 } else { 2.0 * (kw * 1.5 + gap) };
-        let space = Rect::from_min_size(pos2(space_x, y), vec2(space_w, kh));
-        if widgets::button(ui, space, "kp-space", &Btn::new("space").size(15.0)).clicked() {
-            feedback::tap(ctx);
-            if !k.buf.is_empty() && !k.buf.ends_with(' ') && k.buf.chars().count() < NAME_MAX {
-                k.buf.push(' ');
-                k.shift = true;
-            }
-        }
-        let done = Rect::from_min_size(pos2(space.right() + gap, y), vec2(done_w, kh));
-        if widgets::button(ui, done, "kp-done", &Btn::primary("Done").icon(Icon::Check).size(22.0)).clicked() {
-            *close = Some(true);
-        }
-    });
 }
 
 /// The hidden debug panel (session-only switches, see `game::debug`).

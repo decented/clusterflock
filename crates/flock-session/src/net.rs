@@ -19,15 +19,29 @@
 //! * Host: every joiner's My Signet attestation must verify for the runtime
 //!   key its QUIC handshake proved, for app id [`APP_TAG`], before it is
 //!   reported `Joined` (with the verified persona). A failing joiner is
-//!   kicked and never reaches the authority. Expiry is enforced live.
-//! * Client, online/Nearby: the host's attestation must verify at
-//!   `Connected`, or the join fails.
+//!   disconnected (not banned) and never reaches the authority. Expiry is
+//!   enforced live.
+//! * The one exception, off unless the host asks for it
+//!   ([`QuicHost::set_nearby_guests`]): a joiner who is close by may play as a
+//!   guest, `Joined` with no persona. Close by means the joiner proved the
+//!   room's LAN token from a local address ([`Admission::Lan`], Fray's own
+//!   finding), or this host is the Bluetooth door ([`host_bluetooth`]). The
+//!   path a joiner reports is its own claim and decides nothing. A room code
+//!   or an invite always needs the attestation, on the same Wi-Fi too. An
+//!   attestation that does not verify goes no further than this file. When a
+//!   nearby player's approval runs out they stay, as a guest.
+//! * Client, online (code or invite): the host's attestation must verify at
+//!   `Connected`, or the join fails, whatever path the link took.
+//! * Client, Nearby ([`join_nearby`]: this phone dialled the LAN door itself):
+//!   a host whose attestation does not verify is a host who is not signed in,
+//!   with no persona.
 //! * Client, Bluetooth (`PathKind::Virtual`): fray's virtual host withholds
 //!   its attestation from the radio-range welcome, so the check is deferred:
 //!   [`ClientTransport::host_check_pending`] stays true until
 //!   [`ClientTransport::verify_host`] verifies the attestation the host sends
 //!   after Accept (`ToClient::HostAttestation`) against the host key QUIC
-//!   proved; [`crate::ClientSession`] shows no lobby until then.
+//!   proved; [`crate::ClientSession`] shows no lobby until then. As on Nearby,
+//!   one that does not verify (or is empty) is a host who is not signed in.
 
 use std::path::Path;
 
@@ -39,6 +53,7 @@ use decented_net::{
     RoomInfo,
 };
 
+use crate::host::MAX_LINKS;
 use crate::transport::{ClientNetEvent, ClientTransport, HostIdentity, HostNetEvent, HostTransport, LinkPath, PeerKey};
 
 // Signet Play 0.8 and Fray expose different versions of the public key
@@ -57,12 +72,26 @@ pub const APP_TAG: &str = "gameflock";
 
 const _: () = assert!(decented_net::MAX_RELIABLE_LEN == crate::proto::MAX_RELIABLE_LEN);
 
+/// The close reason a joiner without a valid approval is given. Our own code
+/// for it, not text to show: [`GUEST_REFUSED`] or [`APPROVAL_REFUSED`] is what
+/// they read.
+const NEEDS_SIGN_IN: &str = "needs sign-in";
+
+/// Shown to a joiner refused for want of a valid My Signet approval.
+pub const GUEST_REFUSED: &str = "This host only lets in players signed in with My Signet.";
+
+/// Shown instead to a joiner who did send an approval: the host could not
+/// verify it, and a wrong clock is the likely reason.
+pub const APPROVAL_REFUSED: &str =
+    "The host couldn't check your My Signet sign-in. Check both phones have the right date and time.";
+
 /// Network settings for Flock with the data dir where the identity key lives.
 pub fn net_config(data_dir: impl AsRef<Path>) -> NetConfig {
     let mut cfg = NetConfig::new(data_dir.as_ref(), APP_TAG);
     // A newer snapshot supersedes queued positions. Keep reliable course
     // rows and lobby messages on their existing budget.
     cfg.lossy_send_queue_bytes = 3072;
+    cfg.max_room_players = MAX_LINKS as u8;
     cfg
 }
 
@@ -71,11 +100,18 @@ pub fn load_identity(data_dir: impl AsRef<Path>) -> Result<Identity, String> {
     Identity::load_or_create(data_dir.as_ref())
 }
 
+/// A door with more places than the room has seats: the seats are the
+/// authority's to give, and a full door would refuse a player before the
+/// authority hears of them (see [`MAX_LINKS`]).
+pub(crate) fn room_info(name: String) -> RoomInfo {
+    RoomInfo { name, max_players: MAX_LINKS as u8 }
+}
+
 /// Start hosting a room. The same room is reachable by its room code online
 /// and shows up to Nearby browsers on the LAN. Read the code from
 /// [`QuicHost::code`] once `is_ready()`.
 pub fn host_room(cfg: &NetConfig, id: &Identity, room_name: &str) -> QuicHost {
-    let room = RoomInfo { name: room_name.chars().take(24).collect(), max_players: crate::proto::MAX_SEATS as u8 };
+    let room = room_info(room_name.chars().take(24).collect());
     QuicHost::new(decented_net::host(cfg, id, room))
 }
 
@@ -84,11 +120,8 @@ pub fn host_room(cfg: &NetConfig, id: &Identity, room_name: &str) -> QuicHost {
 /// the host's name; fray withholds the host's attestation from the welcome
 /// (anyone in radio range can read it).
 pub fn host_bluetooth(cfg: &NetConfig, id: &Identity, room_label: &str, links: VirtualLinkReceiver) -> QuicHost {
-    let room = RoomInfo {
-        name: bluetooth_room_name(room_label),
-        max_players: crate::proto::MAX_SEATS as u8,
-    };
-    QuicHost::new(decented_net::host_virtual(cfg, id, room, links))
+    let room = room_info(bluetooth_room_name(room_label));
+    QuicHost { bluetooth: true, ..QuicHost::new(decented_net::host_virtual(cfg, id, room, links)) }
 }
 
 /// "Bluetooth game · room 1A2B".
@@ -98,18 +131,18 @@ pub fn bluetooth_room_name(room_label: &str) -> String {
 
 /// Join by room code (online, through the relays).
 pub fn join_code(cfg: &NetConfig, id: &Identity, code: &str) -> QuicClient {
-    QuicClient::new(decented_net::join(cfg, id, code))
+    QuicClient::new(decented_net::join(cfg, id, code), id)
 }
 
 /// Join a room at a known address with its LAN admission token (the
 /// headless smoke check; tests).
 pub fn join_addr(cfg: &NetConfig, id: &Identity, addr: std::net::SocketAddr, lan_token: &str) -> QuicClient {
-    QuicClient::new(decented_net::join_addr(cfg, id, addr, lan_token))
+    QuicClient::new(decented_net::join_addr(cfg, id, addr, lan_token), id)
 }
 
-/// Join a room found by [`browse_nearby`].
+/// Join a room found by [`browse_nearby`]. The host need not be signed in.
 pub fn join_nearby(cfg: &NetConfig, id: &Identity, room: &LanRoom) -> QuicClient {
-    QuicClient::new(decented_net::join_lan(cfg, id, room))
+    QuicClient { dialled: Dialled::Lan, ..QuicClient::new(decented_net::join_lan(cfg, id, room), id) }
 }
 
 /// Join by invite (online, through the relays): the Keep's runtime public key
@@ -118,7 +151,7 @@ pub fn join_nearby(cfg: &NetConfig, id: &Identity, room: &LanRoom) -> QuicClient
 /// is joined. A failure is worded for a Keep, not a room code: see
 /// [`join_failure_text_for`].
 pub fn join_invite(cfg: &NetConfig, id: &Identity, secret: &[u8; 32], host_key: [u8; 32]) -> QuicClient {
-    QuicClient { invite: true, ..QuicClient::new(decented_net::join_invite(cfg, id, secret, host_key)) }
+    QuicClient { invite: true, ..QuicClient::new(decented_net::join_invite(cfg, id, secret, host_key), id) }
 }
 
 /// [`join_invite`] over a caller-supplied relay (tests, with Fray's
@@ -132,7 +165,7 @@ pub fn join_invite_with_relay(
 ) -> QuicClient {
     QuicClient {
         invite: true,
-        ..QuicClient::new(decented_net::join_invite_with_relay(cfg, id, secret, host_key, relay))
+        ..QuicClient::new(decented_net::join_invite_with_relay(cfg, id, secret, host_key, relay), id)
     }
 }
 
@@ -141,12 +174,15 @@ pub fn join_invite_with_relay(
 /// revoked invite gets no answer at all.
 pub const INVITE_NO_ANSWER: &str = "The Keep didn't answer. The invite may have been revoked, or the Keep is offline.";
 pub const INVITE_NOT_ADMITTED: &str = "The Keep didn't let us in. The invite may have been revoked.";
+/// A join turned away because every place is taken.
+pub const GAME_FULL: &str = "That game is full.";
 /// What a room code that nobody answers means to the player.
 pub const CODE_NO_ANSWER: &str = "No game answered that code. Check the code and that the room is still open.";
 
-/// Join over a Bluetooth link (the radio's `connect` result).
+/// Join over a Bluetooth link (the radio's `connect` result). The host need
+/// not be signed in.
 pub fn join_bluetooth(cfg: &NetConfig, id: &Identity, link: VirtualLink) -> QuicClient {
-    QuicClient::new(decented_net::join_virtual(cfg, id, link))
+    QuicClient { dialled: Dialled::Bluetooth, ..QuicClient::new(decented_net::join_virtual(cfg, id, link), id) }
 }
 
 /// Listen for Nearby rooms; `poll()` returns the current list.
@@ -174,11 +210,13 @@ fn nobody_answered(reason: &FailReason, stage: JoinStage) -> bool {
 
 /// As [`join_failure_text`]. A join nobody answered is worded for what was
 /// dialled: a Keep (`invite`) or a room code. A Keep that turns an invite
-/// away is worded for a Keep too; every other reason keeps Fray's words.
+/// away is worded for a Keep too, and a door with no place left says
+/// [`GAME_FULL`]; every other reason keeps Fray's words.
 pub fn join_failure_text_for(reason: &FailReason, stage: JoinStage, invite: bool) -> String {
     match reason {
         _ if nobody_answered(reason, stage) => format!("{} [{stage:?}]", if invite { INVITE_NO_ANSWER } else { CODE_NO_ANSWER }),
         FailReason::NotAdmitted if invite => format!("{INVITE_NOT_ADMITTED} [{stage:?}]"),
+        FailReason::RoomFull => format!("{GAME_FULL} [{stage:?}]"),
         _ => format!("{reason} [{stage:?}]"),
     }
 }
@@ -206,6 +244,37 @@ pub struct JoinInfo {
 /// `HostLink::with_lan`, `peers_admitted_by`), which would deadlock.
 pub type AdmissionGate = Box<dyn FnMut(&JoinInfo) -> Result<(), String> + Send>;
 
+/// Whether an admission proves the joiner is on this network. Only the LAN
+/// token does, and Fray reports it only when it came from a local address. A
+/// code or an invite works from anywhere, so those prove nothing here.
+fn proves_lan(by: Admission) -> bool {
+    by == Admission::Lan
+}
+
+/// The admission rule: the verified persona, or `Ok(None)` for a `guest`, a
+/// joiner who may play without one. The attestation itself is dropped here.
+fn admit(
+    attestation: Option<&str>,
+    runtime: &nostr::PublicKey,
+    now: u64,
+    guest: bool,
+) -> Result<Option<decented_signet::attestation::PersonaInfo>, String> {
+    match verify_persona(attestation, runtime, now) {
+        Ok(info) => Ok(Some(info)),
+        Err(_) if guest => Ok(None),
+        Err(why) => Err(why),
+    }
+}
+
+/// An admitted peer's standing.
+#[derive(Clone, Copy, Debug)]
+struct Approval {
+    /// When its approval expires (unix s); `None` for a guest.
+    until: Option<u64>,
+    /// It may play as a guest, so it stays when the approval runs out.
+    may_be_guest: bool,
+}
+
 /// A hosted room as a [`HostTransport`]. Room-level events (`Ready`,
 /// `Failed`) are kept for the app to read via [`QuicHost::code`] /
 /// [`QuicHost::failure`].
@@ -213,12 +282,17 @@ pub struct QuicHost {
     handle: Option<HostHandle>,
     ready: bool,
     failure: Option<String>,
-    /// Admitted peers and when their approval expires (unix s).
-    approved: std::collections::HashMap<PeerKey, u64>,
+    /// Admitted peers and their standing.
+    approved: std::collections::HashMap<PeerKey, Approval>,
     paths: std::collections::HashMap<PeerKey, LinkPath>,
     /// Which admission token each approved peer proved.
     admitted: std::collections::HashMap<PeerKey, Admission>,
     gate: Option<AdmissionGate>,
+    /// This is the Bluetooth door: known from how it was opened, never from
+    /// what a joiner says.
+    bluetooth: bool,
+    /// Joiners who are close by may play without an attestation.
+    nearby_guests: bool,
 }
 
 impl QuicHost {
@@ -231,7 +305,28 @@ impl QuicHost {
             paths: Default::default(),
             admitted: Default::default(),
             gate: None,
+            bluetooth: false,
+            nearby_guests: false,
         }
+    }
+
+    /// Let people who are close by play without signing in (see the module's
+    /// admission rules). Off unless set: a Keep, a dedicated or a headless host
+    /// leaves it off, and a listener with an [`AdmissionGate`] never lets a
+    /// guest in. Set it before the first `poll`.
+    pub fn set_nearby_guests(&mut self, on: bool) {
+        self.nearby_guests = on;
+    }
+
+    /// How each peer now in the room was let in, and the path it reported.
+    #[cfg(test)]
+    pub(crate) fn admissions(&self) -> Vec<(Admission, LinkPath)> {
+        self.admitted.iter().map(|(peer, by)| (*by, self.paths[peer])).collect()
+    }
+
+    /// Whether a joiner admitted by `by` may play as a guest here.
+    fn may_be_guest(&self, by: Admission) -> bool {
+        self.nearby_guests && self.gate.is_none() && (self.bluetooth || proves_lan(by))
     }
 
     /// Put a gate in front of admission (see [`AdmissionGate`]). The Keep uses
@@ -315,8 +410,16 @@ impl HostTransport for QuicHost {
     fn poll(&mut self) -> Option<HostNetEvent> {
         let h = self.handle.as_ref()?;
         let now = unix_now();
-        // Approval expiry is enforced live: the player is removed.
-        if let Some(peer) = self.approved.iter().find_map(|(&peer, &until)| (until <= now).then_some(peer)) {
+        // Approval expiry is enforced live: the player is removed, or plays on
+        // as a guest where they could have joined as one.
+        if let Some((peer, stays)) =
+            self.approved.iter().find_map(|(&peer, a)| a.until.is_some_and(|t| t <= now).then_some((peer, a.may_be_guest)))
+        {
+            if stays {
+                log::info!("[net] {peer}'s approval ran out: a guest from now on");
+                self.approved.insert(peer, Approval { until: None, may_be_guest: true });
+                return Some(HostNetEvent::ApprovalEnded { peer });
+            }
             self.approved.remove(&peer);
             self.paths.remove(&peer);
             self.admitted.remove(&peer);
@@ -332,18 +435,22 @@ impl HostTransport for QuicHost {
                 HostEvent::Failed { reason } => self.failure = Some(reason),
                 HostEvent::PeerJoined { peer, path, pubkey, attestation, admitted_by, .. } => {
                     // ADMISSION: the persona attestation must verify for the
-                    // runtime key this peer's handshake proved.
-                    let info = match verify_persona(attestation.as_deref(), &signet_key(pubkey), now) {
+                    // runtime key this peer's handshake proved, unless the
+                    // peer is close by and this room lets guests in.
+                    let may_be_guest = self.may_be_guest(admitted_by);
+                    let info = match admit(attestation.as_deref(), &signet_key(pubkey), now, may_be_guest) {
                         Ok(info) => info,
                         Err(why) => {
                             log::info!("[net] {peer} refused: {why}");
-                            // Refused, not banned: they may sign in and come back.
-                            h.disconnect(peer);
+                            // Refused, not banned: they may sign in and come back,
+                            // or play here nearby.
+                            h.disconnect_with_reason(peer, NEEDS_SIGN_IN);
                             continue;
                         }
                     };
                     let path = link_path(path);
-                    if let Some(gate) = self.gate.as_mut() {
+                    // No persona, no gate: `may_be_guest` is false with a gate set.
+                    if let (Some(gate), Some(info)) = (self.gate.as_mut(), info.as_ref()) {
                         let join = JoinInfo { peer: peer.0, admitted_by, persona: info.persona.to_bytes(), path };
                         if let Err(why) = gate(&join) {
                             log::info!("[net] {peer} refused by the gate: {why}");
@@ -352,10 +459,13 @@ impl HostTransport for QuicHost {
                             continue;
                         }
                     }
-                    self.approved.insert(peer.0, info.valid_until);
+                    self.approved.insert(peer.0, Approval { until: info.as_ref().map(|i| i.valid_until), may_be_guest });
                     self.admitted.insert(peer.0, admitted_by);
                     self.paths.insert(peer.0, path);
-                    let persona = Some(persona_npub(info.persona));
+                    if info.is_none() {
+                        log::info!("[net] {peer} plays as a guest");
+                    }
+                    let persona = info.map(|i| persona_npub(i.persona));
                     return Some(HostNetEvent::Joined { peer: peer.0, path, persona });
                 }
                 HostEvent::PeerLeft { peer, reason } => {
@@ -426,9 +536,20 @@ impl HostTransport for QuicHost {
     }
 }
 
+/// Which way this phone itself dialled. Set by the function that dialled,
+/// never read from the link: a code join that resolves over the LAN is online.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dialled {
+    /// By code, invite or address: the host's attestation must verify.
+    Online,
+    Lan,
+    Bluetooth,
+}
+
 /// A join (by code, LAN or Bluetooth) as a [`ClientTransport`].
 pub struct QuicClient {
     handle: Option<ClientHandle>,
+    dialled: Dialled,
     /// When the host's approval expires (unix s), once verified.
     allowed_until: Option<u64>,
     path: Option<LinkPath>,
@@ -439,18 +560,26 @@ pub struct QuicClient {
     deferred: bool,
     /// Joined by invite, so a failure is worded for a Keep, not a code.
     invite: bool,
+    /// This phone sent the host an approval.
+    sent_approval: bool,
+    /// The persona that approval names (`npub1...`).
+    own_persona: Option<String>,
 }
 
 impl QuicClient {
-    pub fn new(handle: ClientHandle) -> Self {
+    /// An online join by `handle`, dialled as `id`.
+    pub fn new(handle: ClientHandle, id: &Identity) -> Self {
         QuicClient {
             handle: Some(handle),
+            dialled: Dialled::Online,
             allowed_until: None,
             path: None,
             failed: None,
             host_key: None,
             deferred: false,
             invite: false,
+            sent_approval: id.attestation().is_some_and(|a| !a.is_empty()),
+            own_persona: persona_named_by(id),
         }
     }
 
@@ -484,6 +613,10 @@ impl ClientTransport for QuicClient {
     fn poll(&mut self) -> Option<ClientNetEvent> {
         let h = self.handle.as_ref()?;
         if self.allowed_until.is_some_and(|until| until <= unix_now()) {
+            if self.dialled != Dialled::Online {
+                self.allowed_until = None;
+                return Some(ClientNetEvent::HostApprovalEnded);
+            }
             self.reject();
             return Some(ClientNetEvent::Disconnected {
                 host_left: false,
@@ -496,7 +629,7 @@ impl ClientTransport for QuicClient {
                 let path = link_path(path);
                 self.path = Some(path);
                 let mut persona = None;
-                if path == LinkPath::Bluetooth {
+                if self.dialled == Dialled::Bluetooth {
                     // ADMISSION: a Bluetooth host withholds its attestation
                     // here; it is verified after Accept (`verify_host`).
                     self.host_key = Some(signet_key(host_pubkey));
@@ -507,6 +640,7 @@ impl ClientTransport for QuicClient {
                             self.allowed_until = Some(info.valid_until);
                             persona = Some(persona_npub(info.persona));
                         }
+                        Err(why) if self.dialled == Dialled::Lan => log::info!("[net] the nearby host is not signed in: {why}"),
                         Err(_) => {
                             self.reject();
                             return Some(ClientNetEvent::Failed(crate::client::HOST_UNVERIFIED.into()));
@@ -530,6 +664,9 @@ impl ClientTransport for QuicClient {
             }
             ClientEvent::Reliable(b) => ClientNetEvent::Reliable(b.to_vec()),
             ClientEvent::Lossy(b) => ClientNetEvent::Lossy(b.to_vec()),
+            ClientEvent::Disconnected { reason: DisconnectReason::KickedWith(why) } if why == NEEDS_SIGN_IN => {
+                ClientNetEvent::Failed(if self.sent_approval { APPROVAL_REFUSED } else { GUEST_REFUSED }.into())
+            }
             ClientEvent::Disconnected { reason } => ClientNetEvent::Disconnected {
                 host_left: reason == DisconnectReason::HostLeft,
                 reason: format!("{reason:?}"),
@@ -563,13 +700,18 @@ impl ClientTransport for QuicClient {
         self.deferred
     }
 
-    fn verify_host(&mut self, attestation: &str) -> Result<String, String> {
-        // Only the key this link's handshake proved can be vouched for.
+    fn verify_host(&mut self, attestation: &str) -> Result<Option<String>, String> {
+        // Only the key this link's handshake proved can be vouched for, and
+        // only a Bluetooth join sets one here.
         let key = self.host_key.ok_or("no host key was proved on this link")?;
-        let info = verify_persona(Some(attestation), &key, unix_now())?;
+        let info = admit(Some(attestation), &key, unix_now(), self.dialled == Dialled::Bluetooth)?;
         self.deferred = false;
-        self.allowed_until = Some(info.valid_until);
-        Ok(persona_npub(info.persona))
+        self.allowed_until = info.as_ref().map(|i| i.valid_until);
+        Ok(info.map(|i| persona_npub(i.persona)))
+    }
+
+    fn accepts_own_seat(&self, persona: Option<&str>) -> bool {
+        self.dialled != Dialled::Online || (persona.is_some() && persona == self.own_persona.as_deref())
     }
 }
 
@@ -597,15 +739,13 @@ pub fn own_persona(id: &Identity) -> Option<(String, String)> {
     Some((json, persona_npub(info.persona)))
 }
 
-/// Shown to a host who tries to open the Bluetooth door without a valid
-/// My Signet approval of its own.
-pub const BLUETOOTH_NEEDS_SIGNET: &str = "Sign in with My Signet to host over Bluetooth.";
-
-/// Whether `id` can host over Bluetooth now: Bluetooth joiners verify the
-/// host's own attestation after Accept, so a host without a currently valid
-/// one would only accept joiners who then fail. `Err` is text for the UI.
-pub fn bluetooth_host_check(id: &Identity) -> Result<(), String> {
-    own_persona(id).map(|_| ()).ok_or_else(|| BLUETOOTH_NEEDS_SIGNET.to_string())
+/// The persona the identity's attestation names (`npub1...`), whatever this
+/// phone's clock says: the host goes by its own clock.
+fn persona_named_by(id: &Identity) -> Option<String> {
+    let json = id.attestation()?;
+    let event = serde_json::from_str(json).ok()?;
+    let while_valid = decented_signet::attestation::valid_until_of(&event)?;
+    verify_persona(Some(json), &signet_key(id.pubkey()), while_valid).ok().map(|info| persona_npub(info.persona))
 }
 
 /// A runtime identity vouched for by a synthetic `persona`, signed now (the
@@ -642,6 +782,13 @@ mod tests {
             let text = |invite| join_failure_text_for(&reason, JoinStage::FindingHost, invite);
             assert_eq!(text(true), format!("{INVITE_NO_ANSWER} [FindingHost]"), "{reason:?}");
             assert_eq!(text(false), format!("{CODE_NO_ANSWER} [FindingHost]"), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_door_with_no_place_left_says_the_game_is_full() {
+        for invite in [false, true] {
+            assert_eq!(join_failure_text_for(&FailReason::RoomFull, JoinStage::Handshake, invite), "That game is full. [Handshake]");
         }
     }
 
@@ -770,9 +917,9 @@ mod tests {
     }
 
     /// A Bluetooth host whose attestation does not verify for the key it
-    /// proved: the joiner is accepted, then refuses the host.
+    /// proved: a host who is not signed in, and no persona is shown for it.
     #[test]
-    fn a_bluetooth_host_with_a_bad_attestation_is_refused_after_accept() {
+    fn a_bluetooth_host_with_a_bad_attestation_has_no_persona_after_accept() {
         let dir = std::env::temp_dir().join(format!("flock-bt-bad-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let cfg = quiet_cfg(&dir);
@@ -792,9 +939,8 @@ mod tests {
         assert!(pump(&mut host, &mut [&mut me], t0, |h, _| !h.pending_joiners().is_empty()));
         let peer = host.pending_joiners()[0].peer;
         host.accept_pending(peer);
-        assert!(pump(&mut host, &mut [&mut me], t0, |_, c| c[0].phase().is_dead()), "{:?}", me.phase());
-        assert_eq!(*me.phase(), ClientPhase::Failed(crate::client::HOST_UNVERIFIED.into()));
-        assert!(me.lobby().is_none() || me.host_persona().is_none());
+        assert!(pump(&mut host, &mut [&mut me], t0, |_, c| *c[0].phase() == ClientPhase::Lobby), "{:?}", me.phase());
+        assert_eq!(me.host_persona(), None, "someone else's approval names nobody");
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -868,12 +1014,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// L3: only a host with a valid approval of its own can open the
-    /// Bluetooth door.
+    /// The admission rule by itself. The path a joiner reports is not one of
+    /// its inputs.
     #[test]
-    fn the_bluetooth_door_needs_the_hosts_own_approval() {
-        assert_eq!(bluetooth_host_check(&Identity::ephemeral()), Err(BLUETOOTH_NEEDS_SIGNET.to_string()));
-        assert!(bluetooth_host_check(&test_identity()).is_ok());
+    fn only_the_lan_token_or_the_bluetooth_door_makes_a_guest() {
+        let invite = Admission::Invite(InviteId::of(&[7; 32]));
+        assert!(proves_lan(Admission::Lan));
+        for by in [Admission::Code, invite, Admission::Other] {
+            assert!(!proves_lan(by), "{by:?}");
+        }
+        let key = Keys::generate().public_key();
+        assert!(admit(None, &key, unix_now(), false).is_err());
+        assert_eq!(admit(None, &key, unix_now(), true).map(|p| p.is_none()), Ok(true));
+        let dir = std::env::temp_dir().join(format!("flock-doors-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (_tx, links) = decented_net::virtual_link_queue(1);
+        let mut bt = host_bluetooth(&quiet_cfg(&dir), &test_identity(), "1A2B", links);
+        assert!(!bt.may_be_guest(Admission::Lan), "off unless asked for");
+        bt.set_nearby_guests(true);
+        assert!(bt.may_be_guest(Admission::Other), "the Bluetooth door knows what it is");
+        bt.bluetooth = false;
+        assert!(bt.may_be_guest(Admission::Lan));
+        for by in [Admission::Code, invite, Admission::Other] {
+            assert!(!bt.may_be_guest(by), "{by:?}");
+        }
+        bt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A LAN door that never has peers.

@@ -1006,10 +1006,10 @@ mod admission {
         fn host_check_pending(&self) -> bool {
             self.pending.load(Ordering::Relaxed)
         }
-        fn verify_host(&mut self, a: &str) -> Result<String, String> {
+        fn verify_host(&mut self, a: &str) -> Result<Option<String>, String> {
             if a == "good" {
                 self.pending.store(false, Ordering::Relaxed);
-                Ok("npub1host".into())
+                Ok(Some("npub1host".into()))
             } else {
                 Err("bad".into())
             }

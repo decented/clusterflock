@@ -128,7 +128,7 @@ impl Rig {
 
     fn join_code(&self, id: &Identity, name: &str) -> ClientSession {
         let handle = decented_net::join_with_relay(&self.cfg, id, &self.code(), Box::new(self.hub.client()));
-        ClientSession::new(Box::new(net::QuicClient::new(handle)), name, 0)
+        ClientSession::new(Box::new(net::QuicClient::new(handle, id)), name, 0)
     }
 
     fn now(&self) -> u64 {

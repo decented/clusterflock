@@ -11,6 +11,7 @@ pub mod join;
 pub mod keeps;
 pub mod lobby;
 pub mod multiplayer;
+pub mod name_pad;
 pub mod nearby;
 pub mod online_common;
 pub mod online_flow;
@@ -98,7 +99,9 @@ pub enum Transition {
     Cut(Box<dyn Screen>),
     /// Go back one screen. On the first screen this quits (Android: to the background).
     Pop,
-    /// Pop screens until the one with this `name()` is on top.
+    /// Pop screens until the one with this `name()` is on top. If the stack has
+    /// none, a new one takes the place of the screen on top ("home": of every
+    /// screen), so this never leaves the player where they were.
     PopTo(&'static str),
     /// Leave the app.
     Quit,
@@ -146,6 +149,14 @@ pub trait Screen {
         crate::platform::os::Orientation::Portrait
     }
 
+    /// Is this screen, as it stands, about playing online? The engine asks for
+    /// My Signet's approval before showing one. It goes by what the screen is
+    /// about to do, not by its name: the same lobby serves an online room and a
+    /// nearby one.
+    fn needs_online(&self) -> bool {
+        false
+    }
+
     /// Keep the screen on while this screen is showing (a run in progress).
     fn keep_awake(&self) -> bool {
         false
@@ -172,6 +183,7 @@ pub const SCREENS: &[(&str, fn() -> Box<dyn Screen>)] = &[
     ("more_games_downloading_sample", || Box::new(games::GamesScreen::sample_downloading())),
     ("more_games_open_sample", || Box::new(games::GamesScreen::sample_open())),
     ("multiplayer_menu", || Box::new(multiplayer::MultiplayerScreen::sample())),
+    ("multiplayer_menu_guest", || Box::new(multiplayer::MultiplayerScreen::guest_sample())),
     ("join_keypad", || Box::new(join::JoinScreen::sample())),
     ("join_waiting", || Box::new(join::JoinScreen::waiting_sample())),
     ("join_failed", || Box::new(join::JoinScreen::failed_sample())),
@@ -180,12 +192,19 @@ pub const SCREENS: &[(&str, fn() -> Box<dyn Screen>)] = &[
     ("my_keeps_sample", || Box::new(keeps::KeepsScreen::sample())),
     ("nearby_list", || Box::new(nearby::NearbyScreen::sample())),
     ("nearby_empty", || Box::new(nearby::NearbyScreen::empty_sample())),
+    ("nearby_list_guest", || Box::new(nearby::NearbyScreen::guest_sample())),
+    ("nearby_empty_guest", || Box::new(nearby::NearbyScreen::guest_empty_sample())),
+    ("bluetooth_scan_guest", || Box::new(bluetooth::BluetoothScreen::guest_scan_sample())),
+    ("bluetooth_host_guest", || Box::new(bluetooth::BluetoothScreen::guest_host_sample())),
     ("bluetooth_scan", || Box::new(bluetooth::BluetoothScreen::scan_sample())),
     ("bluetooth_host", || Box::new(bluetooth::BluetoothScreen::host_sample())),
     ("bluetooth_permission", || Box::new(bluetooth::BluetoothScreen::permission_sample())),
     ("lobby_host", || Box::new(lobby::LobbyScreen::host_sample())),
     ("lobby_guest", || Box::new(lobby::LobbyScreen::guest_sample())),
     ("lobby_keep_sample", || Box::new(lobby::LobbyScreen::keep_sample())),
+    ("lobby_nearby_guest_host", || Box::new(lobby::LobbyScreen::nearby_guest_host_sample())),
+    ("lobby_nearby_host", || Box::new(lobby::LobbyScreen::nearby_host_sample())),
+    ("lobby_nearby_guest", || Box::new(lobby::LobbyScreen::nearby_guest_sample())),
     ("lobby_waiting", || Box::new(lobby::LobbyScreen::waiting_sample())),
     ("practice", || Box::new(practice::PracticeScreen::new())),
     ("solo_over", || Box::new(solo_over::SoloOverScreen::sample())),
@@ -344,6 +363,11 @@ impl Router {
                     while self.stack.len() > 1 && self.stack.last().is_some_and(|s| s.name() != name) {
                         self.stack.pop();
                     }
+                } else if name == online_flow::MENU {
+                    self.stack.pop();
+                    self.stack.push(Box::new(multiplayer::MultiplayerScreen::new()));
+                } else {
+                    self.stack = vec![Box::new(home::HomeScreen::new())];
                 }
             }
             Transition::None | Transition::Quit => {}
@@ -398,6 +422,31 @@ mod tests {
         r.apply(Transition::Replace(Box::new(Named("e"))));
         settle(&mut r);
         assert_eq!(r.names(), ["e"]);
+    }
+
+    /// A target that is not in the stack never leaves the player on the screen
+    /// they were leaving.
+    #[test]
+    fn pop_to_a_screen_the_stack_does_not_hold_opens_it() {
+        let stack = |names: &[&'static str]| {
+            let mut r = Router::new(Box::new(Named(names[0])));
+            for n in &names[1..] {
+                r.apply(Transition::Push(Box::new(Named(n))));
+                settle(&mut r);
+            }
+            r
+        };
+        for (names, to, want) in [
+            (&["home", "settings", "lobby"][..], online_flow::MENU, &["home", "settings", "multiplayer"][..]),
+            (&["lobby"], online_flow::MENU, &["multiplayer"]),
+            (&["home", "multiplayer", "lobby"], online_flow::MENU, &["home", "multiplayer"]),
+            (&["practice", "run"], "home", &["home"]),
+        ] {
+            let mut r = stack(names);
+            r.apply(Transition::PopTo(to));
+            settle(&mut r);
+            assert_eq!(r.names(), want, "{names:?}");
+        }
     }
 
     #[test]

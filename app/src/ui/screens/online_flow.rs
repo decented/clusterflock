@@ -2,7 +2,8 @@
 //!
 //! * One seam for opening sessions (`open_host`, `open_join_code`,
 //!   `open_nearby`, `open_bluetooth`, `radio`): production code calls the real
-//!   `OnlineSession` constructors (which need My Signet's approval); tests
+//!   `OnlineSession` constructors (which need My Signet's approval for online
+//!   play, and nothing for nearby play); tests
 //!   install closures that build loopback / fake-radio sessions instead.
 //! * The join-link stash the engine fills from `gameflock://join#CODE` and
 //!   `gameflock://keep/...`.
@@ -56,6 +57,7 @@ pub mod seam {
     #[derive(Default)]
     pub struct Seam {
         pub host: Option<Box<dyn FnMut() -> Result<OnlineSession, String>>>,
+        pub host_nearby: Option<Box<dyn FnMut() -> Result<OnlineSession, String>>>,
         pub join_code: Option<Box<dyn FnMut(&str) -> Result<OnlineSession, String>>>,
         pub join_invite: Option<Box<dyn FnMut(&[u8; 32], &[u8; 32]) -> Result<OnlineSession, String>>>,
         pub bluetooth_join: Option<Box<dyn FnMut(&BleSeen) -> Result<OnlineSession, String>>>,
@@ -85,6 +87,17 @@ pub fn radio() -> Arc<dyn Ble> {
     ble::get()
 }
 
+/// Open a room for people close by only (no online code, no sign-in).
+pub fn open_host_nearby(ctx: &mut Ctx) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(mut f) = seam::SEAM.with(|s| s.borrow_mut().host_nearby.take()) {
+        let res = f();
+        seam::SEAM.with(|s| s.borrow_mut().host_nearby = Some(f));
+        return res.map(online::put);
+    }
+    OnlineSession::host_nearby(ctx.data_dir, ctx.profile.play_name(), ctx.profile.preferred_colour()).map(online::put)
+}
+
 /// Open a room (code + Nearby at once) and make it the app's session.
 pub fn open_host(ctx: &mut Ctx) -> Result<(), String> {
     #[cfg(test)]
@@ -93,7 +106,7 @@ pub fn open_host(ctx: &mut Ctx) -> Result<(), String> {
         seam::SEAM.with(|s| s.borrow_mut().host = Some(f));
         return res.map(online::put);
     }
-    OnlineSession::host(ctx.data_dir, &ctx.profile.name, ctx.profile.preferred_colour()).map(online::put)
+    OnlineSession::host(ctx.data_dir, ctx.profile.play_name(), ctx.profile.preferred_colour()).map(online::put)
 }
 
 /// Join by room code.
@@ -107,7 +120,7 @@ pub fn open_join_code(ctx: &mut Ctx, code: &str) -> Result<(), String> {
             return res.map(online::put);
         }
     }
-    OnlineSession::join_code(ctx.data_dir, code, &ctx.profile.name, ctx.profile.preferred_colour()).map(online::put)
+    OnlineSession::join_code(ctx.data_dir, code, ctx.profile.play_name(), ctx.profile.preferred_colour()).map(online::put)
 }
 
 /// Join a Keep by invite (online, through the relays).
@@ -121,12 +134,12 @@ pub fn open_join_invite(ctx: &mut Ctx, host_key: [u8; 32], secret: [u8; 32]) -> 
             return res.map(online::put);
         }
     }
-    OnlineSession::join_invite(ctx.data_dir, host_key, secret, &ctx.profile.name, ctx.profile.preferred_colour()).map(online::put)
+    OnlineSession::join_invite(ctx.data_dir, host_key, secret, ctx.profile.play_name(), ctx.profile.preferred_colour()).map(online::put)
 }
 
 /// Join a room heard on the LAN.
 pub fn open_nearby(ctx: &mut Ctx, room: &LanRoom) -> Result<(), String> {
-    OnlineSession::join_nearby(ctx.data_dir, room, &ctx.profile.name, ctx.profile.preferred_colour()).map(online::put)
+    OnlineSession::join_nearby(ctx.data_dir, room, ctx.profile.play_name(), ctx.profile.preferred_colour()).map(online::put)
 }
 
 /// Join a Bluetooth game found by the scan.
@@ -137,7 +150,7 @@ pub fn open_bluetooth(ctx: &mut Ctx, seen: &BleSeen) -> Result<(), String> {
         seam::SEAM.with(|s| s.borrow_mut().bluetooth_join = Some(f));
         return res.map(online::put);
     }
-    OnlineSession::join_bluetooth_with(radio(), ctx.data_dir, seen, &ctx.profile.name, ctx.profile.preferred_colour()).map(online::put)
+    OnlineSession::join_bluetooth_with(radio(), ctx.data_dir, seen, ctx.profile.play_name(), ctx.profile.preferred_colour()).map(online::put)
 }
 
 /// Open the hosting session's Bluetooth door.
@@ -151,13 +164,31 @@ pub fn start_bluetooth(s: &mut OnlineSession, colour: u8) -> Result<(), String> 
     s.start_bluetooth_with(radio(), colour)
 }
 
-/// Back to the multiplayer menu: leave the room, say why.
+/// Back to the multiplayer menu: leave the room, say why. The one way out of a
+/// room for every screen that shows one (lobby, match, results), whatever is
+/// below it: `PopTo` opens the menu where the stack has none.
 pub fn leave_to_menu(ctx: &mut Ctx, why: Option<&str>) -> Transition {
     online::leave();
     if let Some(w) = why {
         ctx.say(w);
     }
     Transition::PopTo(MENU)
+}
+
+/// The player pressed Back in a room.
+pub fn leave_by_choice(ctx: &mut Ctx) -> Transition {
+    let host = online::with(|s| s.is_host()).unwrap_or(false);
+    leave_to_menu(ctx, host.then_some("Room closed"))
+}
+
+/// The match's way out when the room is gone: the link is dead, or the session
+/// was closed elsewhere (whoever did that said why).
+pub fn leave_if_ended(ctx: &mut Ctx) -> Option<Transition> {
+    match online::with(|s| s.dead_reason()) {
+        Some(None) => None,
+        Some(Some(why)) => Some(leave_to_menu(ctx, Some(&why))),
+        None => Some(leave_to_menu(ctx, None)),
+    }
 }
 
 // ─── hand-off to the match ──────────────────────────────────────────────────
@@ -199,9 +230,9 @@ impl RunDriver for SlotDriver {
 /// results screen for the run screen on the online session.
 ///
 /// HOOK: `RunScreen::online(driver, on_over)` is the gameplay code's
-/// constructor. Leaving mid-match (its Back pressed twice) only pops; the
-/// multiplayer menu leaves the room when it shows up again, so the session
-/// never outlives its screens.
+/// constructor. Leaving mid-match (its Back pressed twice) goes through
+/// [`leave_by_choice`], and a room that ends mid-match through
+/// [`leave_if_ended`], so the session never outlives its screens.
 pub fn start_run() -> Transition {
     Transition::Replace(Box::new(RunScreen::online(
         Box::new(SlotDriver::default()),
@@ -224,7 +255,9 @@ pub fn show_results() -> Transition {
 
 /// What a frame of the session said, for the lobby and the results.
 pub enum Next {
-    Dead(String),
+    /// The room is over; why, unless the session was closed elsewhere (whoever
+    /// did that said why).
+    Dead(Option<String>),
     Run,
     Results,
     Lobby,
@@ -236,7 +269,7 @@ pub fn pump(input: InputFrame) -> Next {
     online::with(|s| {
         s.pump(input);
         if let Some(why) = s.dead_reason() {
-            return Next::Dead(why);
+            return Next::Dead(Some(why));
         }
         match s.phase() {
             ClientPhase::Running if s.me().view().is_some() => Next::Run,
@@ -245,7 +278,7 @@ pub fn pump(input: InputFrame) -> Next {
             _ => Next::Stay,
         }
     })
-    .unwrap_or_else(|| Next::Dead("The game ended.".into()))
+    .unwrap_or(Next::Dead(None))
 }
 
 // ─── the online results ─────────────────────────────────────────────────────
@@ -292,7 +325,7 @@ impl Screen for OnlineResults {
     }
     fn update(&mut self, ctx: &mut Ctx) -> Transition {
         match pump(InputFrame::default()) {
-            Next::Dead(why) => return leave_to_menu(ctx, Some(&why)),
+            Next::Dead(why) => return leave_to_menu(ctx, why.as_deref()),
             Next::Run => return start_run(),
             Next::Lobby => return Transition::Replace(Box::new(super::lobby::LobbyScreen::new())),
             Next::Results | Next::Stay => {}

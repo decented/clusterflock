@@ -17,7 +17,7 @@ need to touch `platform/`, `app.rs` or `render/`.
 | `platform/` | `lifecycle`, `viewport` (UI scale, `Insets`, `Viewport`), `touch` (`Touches`, `Keys`), `os` (`Platform` trait), `data_dir` (`Profile`), `android` (JNI) |
 | `haptics/` | `Haptics`, `Pulse`; Android vibrator over JNI |
 | `ui/theme.rs` | palette, fonts, `install` |
-| `account.rs` | My Signet sign-in and online approval (`Account`, over `decented-signet`); `Account::identity_for_online` gates real network use |
+| `account.rs` | My Signet sign-in and online approval (`Account`, over `decented-signet`); `identity_for_online` gates every online socket; `identity_for_nearby` is the same device identity with the approval only while there is a valid one. Opens no connection while nobody is signed in |
 | `ui/screens/` | `Screen`, `Transition`, `Router`, `Ctx`, registry `SCREENS`; `splash`, `home` (placeholder buttons), `settings` (+ `settings_cards`: UPDATES and MORE GAMES), `games` (More games), `account`, `common` |
 | `release.rs` | Cluster Flock's values for the release kit (`nostr-release-kit`): `RELEASE_CHANNEL`, `RELEASE_RELAYS`, `RELEASE_PUBKEY_HEX`, `OWN_PACKAGE`, and the `Config` / `CatalogConfig` the engine builds from them (`update_config`, `catalog_config`). The in-app updater is the kit's `Updater` (on `Ctx::updates`): checks one signed kind-30063 release event per launch, downloads and verifies the APK, hands it to Android's installer. Pins are tested there (`tools/release/release.json` must agree) |
 | `games.rs`, `nostr_fetch.rs` | More games: the built-in `CATALOG_ENTRIES` and icons (Twang Thang, Stampede, Axe'n'Stax; pins read from their own catalogs or published releases; the kit's `Catalog` is built from them) and the one-shot relay reader (`AppFetcher`, the kit's `ReleaseFetcher`) both features use |
@@ -50,7 +50,10 @@ pub enum Transition { None, Push(Box<dyn Screen>), Replace(Box<dyn Screen>), Cut
 
 Push/Replace/Pop/PopTo fade through the background colour (0.14 s out, 0.22 s
 in); input is held back (`ctx.touches` empty) during the fade-out. `Cut` swaps
-at once. `Pop` on the first screen quits: on Android that is `moveTaskToBack`
+at once. `PopTo` a screen the stack does not hold opens a new one: the
+multiplayer menu in place of the screen on top, Home in place of the whole
+stack. A screen that shows a room leaves it through `online_flow::leave_to_menu`,
+which closes the room first. `Pop` on the first screen quits: on Android that is `moveTaskToBack`
 (the loop keeps running), on desktop the window closes.
 
 `Ctx` (built by the engine each call): `dt`, `time`, `viewport`
@@ -71,11 +74,18 @@ for a width of 360-412 points; the screen is about 800-915 points tall.
 
 ### Online-gated screens
 
-`engine::ONLINE_SCREENS` lists screen names (`multiplayer`, `join`, `nearby`,
-`bluetooth`, `lobby`, ...) that need My Signet's online approval. A
-Push/Cut/Replace to one of them is wrapped in `AccountScreen::online(Some(next))`
-until `Account::online_allowed()`. A new multiplayer screen's `name()` goes there
-(a test checks the existing ones). The multiplayer screens are
+A screen that is about playing online says so with `Screen::needs_online()`
+(default `false`): `join` for a room code or an invite, `keeps`, and `lobby`
+while the session in the slot is an online one (`OnlineSession::needs_approval`).
+A Push/Cut/Replace to one is wrapped in the sign-in or approval page
+(`AccountScreen`) until `Account::online_allowed()`; that page also offers
+"Play nearby without signing in". It goes by what the screen is about to do,
+never by its name: the menu, `nearby`, `bluetooth` and the lobby of a nearby
+room open for everyone. A button that opens something online itself (Host
+online, Paste invite) asks `account::gate(ctx)` first. A player who may not
+play online is a guest (`account::is_guest`): show the name others will see
+with `online_common::name_row`. `Profile::play_name()` is the name to use: the
+persona's while it may play online, else the typed one. The multiplayer screens are
 `ui/screens/{multiplayer,join,nearby,bluetooth,lobby}.rs`; the hand-off to the
 match is `ui/screens/online_flow.rs` (`start_run`, `show_results`).
 
@@ -140,7 +150,7 @@ it, call `ctx.haptics.set_enabled(ctx.profile.haptics)` after Settings changes).
   -d "gameflock://join#KWTQPM" org.decented.gameflock`; desktop: `--join KWTQPM`)
   are read by the platform (`Platform::take_launch_link`); the engine parses the
   code and, from Home or the multiplayer menu family, opens the join screen on it
-  (My Signet's gate first). In a room the link is refused with a toast.
+  (My Signet's gate first, as for any online join). In a room the link is refused with a toast.
 - `ctx.muted` is true while backgrounded or unfocused (flock-audio should read it).
 
 ## More games and updates

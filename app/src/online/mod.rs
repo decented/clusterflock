@@ -9,9 +9,17 @@
 //! can open a Bluetooth door into the same room ([`OnlineSession::start_bluetooth`]),
 //! whose joiners wait for the host's Accept. See `docs/api/flock-session.md`.
 //!
-//! Every way in (host, join by code, Nearby, Bluetooth) first takes the
-//! My Signet identity from [`crate::account::identity_for_online`]: with no
-//! approved persona there is no identity and no socket is opened.
+//! Two kinds of play, two identities:
+//!
+//! * Online (host with a room code, join by code, a Keep's invite) takes the My
+//!   Signet identity from [`crate::account::identity_for_online`]: with no
+//!   approved persona there is no identity and no socket is opened.
+//! * Nearby (join over the LAN or Bluetooth, [`OnlineSession::host_nearby`])
+//!   needs no sign-in ([`crate::account::identity_for_nearby`]) and uses
+//!   [`nearby_net_config`]: no relay, no STUN, nothing off this network.
+//!
+//! Every room this phone hosts lets people close by play as guests, through its
+//! LAN and Bluetooth doors only (`QuicHost::set_nearby_guests`).
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -66,6 +74,13 @@ pub fn net_config(data_dir: &Path) -> NetConfig {
     c
 }
 
+/// [`net_config`] for nearby play: this network and Bluetooth only. A room
+/// opened with it has no online code, and nothing here can turn into an online
+/// dial.
+pub fn nearby_net_config(data_dir: &Path) -> NetConfig {
+    net_config(data_dir).lan_only()
+}
+
 fn identity(net: &NetConfig) -> Result<Identity, String> {
     crate::account::identity_for_online(&net.data_dir)
 }
@@ -73,7 +88,7 @@ fn identity(net: &NetConfig) -> Result<Identity, String> {
 /// Listen for Nearby rooms (the caller holds the Wi-Fi multicast lock while
 /// browsing, `Platform::set_multicast_lock`). `browser.poll()` returns the current list of [`LanRoom`]s.
 pub fn browse_nearby(data_dir: &Path) -> LanBrowser {
-    net::browse_nearby(&net_config(data_dir))
+    net::browse_nearby(&nearby_net_config(data_dir))
 }
 
 // ─── Bluetooth radio helpers (no session needed) ────────────────────────────
@@ -159,8 +174,11 @@ impl ClientTransport for DetachedClient {
     fn host_check_pending(&self) -> bool {
         self.0.as_ref().is_some_and(|q| q.host_check_pending())
     }
-    fn verify_host(&mut self, attestation: &str) -> Result<String, String> {
+    fn verify_host(&mut self, attestation: &str) -> Result<Option<String>, String> {
         self.0.as_mut().ok_or("closed")?.verify_host(attestation)
+    }
+    fn accepts_own_seat(&self, persona: Option<&str>) -> bool {
+        self.0.as_ref().is_none_or(|q| q.accepts_own_seat(persona))
     }
 }
 
@@ -242,6 +260,10 @@ pub struct OnlineSession {
     link: Option<HostLink<QuicHost>>,
     /// Hosting: what opening the Bluetooth door needs.
     net: Option<(NetConfig, Identity)>,
+    /// Hosting without an online door ([`OnlineSession::host_nearby`]).
+    nearby_only: bool,
+    /// Joined nearby with a valid approval of this player's own.
+    approved: bool,
     by: JoinedBy,
     code: Option<String>,
     clock: LoopClock,
@@ -283,6 +305,8 @@ impl OnlineSession {
             host,
             link,
             net: None,
+            nearby_only: false,
+            approved: false,
             by,
             code: None,
             clock: LoopClock::real(),
@@ -305,16 +329,38 @@ impl OnlineSession {
         Ok(Self::network_host(net, id, quic, name, colour, HostConfig::default()))
     }
 
+    /// Open a room for people close by only: the beacon on this Wi-Fi, and
+    /// Bluetooth if the host switches it on. It has no online code and needs no
+    /// sign-in; a host with a valid approval still shows it.
+    pub fn host_nearby(data_dir: &Path, name: &str, colour: u8) -> Result<OnlineSession, String> {
+        let net = nearby_net_config(data_dir);
+        let id = crate::account::identity_for_nearby(&net.data_dir)?;
+        let quic = net::host_room(&net, &id, &format!("{name}'s flock"));
+        Ok(Self::network_host_nearby(net, id, quic, name, colour, HostConfig::default()))
+    }
+
+    /// [`Self::network_host`] with no online door. Fray gives every room a code;
+    /// this one is on no relay, so it is never shown.
+    pub fn network_host_nearby(net: NetConfig, id: Identity, quic: QuicHost, name: &str, colour: u8, cfg: HostConfig) -> OnlineSession {
+        let mut s = Self::network_host(net, id, quic, name, colour, cfg);
+        s.nearby_only = true;
+        s.code = None;
+        s
+    }
+
     /// A room on `quic` (opened with `net` and `id`), with the host's own player.
-    pub fn network_host(net: NetConfig, id: Identity, quic: QuicHost, name: &str, colour: u8, cfg: HostConfig) -> OnlineSession {
+    pub fn network_host(net: NetConfig, id: Identity, mut quic: QuicHost, name: &str, colour: u8, cfg: HostConfig) -> OnlineSession {
+        // A room on a phone: people close by may play without signing in.
+        quic.set_nearby_guests(true);
+        let cfg = HostConfig { nearby_guests: true, ..cfg };
         let code = quic.code().map(str::to_string);
         let link = HostLink::new(quic);
         let (mut host, me) = host_with_local_player(Some(Box::new(DetachedLink(link.clone()))), cfg, name, colour);
         match net::own_persona(&id) {
             Some((json, npub)) => host.set_host_identity(Some(json), Some(npub)),
-            None => log::warn!("online: hosting without a verifiable My Signet approval"),
+            None => log::info!("online: hosting as a guest (no My Signet approval)"),
         }
-        log::info!("online: hosting room {}", code.as_deref().unwrap_or("?"));
+        log::info!("online: hosting a room");
         let mut s = OnlineSession::wrap(me, Some(host), Some(link), JoinedBy::Host);
         s.net = Some((net, id));
         s.code = code;
@@ -356,11 +402,13 @@ impl OnlineSession {
 
     /// Join a room heard on the LAN ([`browse_nearby`]).
     pub fn join_nearby(data_dir: &Path, room: &LanRoom, name: &str, colour: u8) -> Result<OnlineSession, String> {
-        let net = net_config(data_dir);
-        let id = identity(&net)?;
-        log::info!("online: joining nearby room {} at {}", room.code, room.addr);
+        let net = nearby_net_config(data_dir);
+        let id = crate::account::identity_for_nearby(&net.data_dir)?;
+        log::info!("online: joining a nearby room at {}", room.addr);
         let link = net::join_nearby(&net, &id, room);
-        Ok(Self::network_client(link, name, colour, JoinedBy::Nearby))
+        let mut s = Self::network_client(link, name, colour, JoinedBy::Nearby);
+        s.approved = net::own_persona(&id).is_some();
+        Ok(s)
     }
 
     /// Join a Bluetooth game found by [`ble_seen`]. The player waits
@@ -372,15 +420,17 @@ impl OnlineSession {
 
     /// [`Self::join_bluetooth`] on a given radio (tests).
     pub fn join_bluetooth_with(radio: Arc<dyn Ble>, data_dir: &Path, seen: &BleSeen, name: &str, colour: u8) -> Result<OnlineSession, String> {
-        let net = net_config(data_dir);
-        let id = identity(&net)?;
+        let net = nearby_net_config(data_dir);
+        let id = crate::account::identity_for_nearby(&net.data_dir)?;
         Self::bluetooth_client(radio, &net, &id, seen, name, colour)
     }
 
     pub(crate) fn bluetooth_client(radio: Arc<dyn Ble>, net: &NetConfig, id: &Identity, seen: &BleSeen, name: &str, colour: u8) -> Result<OnlineSession, String> {
         let link = radio.connect(&seen.device_id)?;
         log::info!("online: joining a Bluetooth game, room {}", seen.advert.room_label());
-        Ok(Self::network_client(net::join_bluetooth(net, id, link), name, colour, JoinedBy::Bluetooth))
+        let mut s = Self::network_client(net::join_bluetooth(net, id, link), name, colour, JoinedBy::Bluetooth);
+        s.approved = net::own_persona(id).is_some();
+        Ok(s)
     }
 
     pub(crate) fn network_client(link: QuicClient, name: &str, colour: u8, by: JoinedBy) -> OnlineSession {
@@ -410,13 +460,11 @@ impl OnlineSession {
                 return Err("Cluster Flock needs the Bluetooth permission.".into())
             }
         }
-        // Joiners verify the host's own attestation after Accept: without a
-        // valid one they would be seated and then fail. Refuse up front.
-        net::bluetooth_host_check(id)?;
         let rid = nostr::Keys::generate().public_key().to_bytes();
         let advert = BleAdvert::new([rid[0], rid[1], rid[2], rid[3]], colour % ble::ADVERT_COLOURS);
         let links = radio.start_advertising(advert)?;
-        let bt = net::host_bluetooth(net, id, &advert.room_label(), links);
+        let mut bt = net::host_bluetooth(net, id, &advert.room_label(), links);
+        bt.set_nearby_guests(true);
         if let Err(e) = link.start_bluetooth(Box::new(bt), Box::new(BleRadio { ble: radio.clone(), advert })) {
             radio.stop_advertising();
             return Err(e);
@@ -445,7 +493,7 @@ impl OnlineSession {
     }
 
     /// Bluetooth joiners waiting for Accept: their verified persona
-    /// (`npub1...`) and the name they typed.
+    /// (`npub1...`; `None` for a guest) and the name they typed.
     pub fn pending_joiners(&self) -> Vec<PendingJoiner> {
         self.host.as_ref().map(|h| h.pending_joiners().to_vec()).unwrap_or_default()
     }
@@ -453,7 +501,8 @@ impl OnlineSession {
     /// Seat a waiting Bluetooth joiner.
     pub fn accept(&mut self, peer: PeerKey) -> bool {
         // The attestation sent to the joiner is re-read now: one that lapsed
-        // since hosting began is not sent (the host refuses the joiner).
+        // since hosting began is not sent (the joiner sees a host who is not
+        // signed in).
         if let (Some(h), Some((_, id))) = (self.host.as_mut(), self.net.as_ref()) {
             match net::own_persona(id) {
                 Some((json, npub)) => h.set_host_identity(Some(json), Some(npub)),
@@ -574,8 +623,47 @@ impl OnlineSession {
     pub fn joined_by(&self) -> JoinedBy {
         self.by
     }
+    /// Hosting a room with no online door: no code, no sharing, no invites.
+    pub fn nearby_only(&self) -> bool {
+        self.nearby_only
+    }
+    /// Is this game online, so that it needs a valid My Signet approval all the
+    /// way through? By how the session was opened, never by the path its link
+    /// took: a code join that runs over the Wi-Fi is online.
+    pub fn needs_approval(&self) -> bool {
+        match self.by {
+            JoinedBy::Host => !self.nearby_only,
+            JoinedBy::Code | JoinedBy::Keep => true,
+            JoinedBy::Nearby | JoinedBy::Bluetooth | JoinedBy::Offline => false,
+        }
+    }
+    /// Joined nearby with a valid approval, and the host seated this player as
+    /// a guest all the same: it could not check them (a wrong clock, say).
+    pub fn host_could_not_check_me(&self) -> bool {
+        self.approved
+            && self.me.lobby().zip(self.me.my_seat()).is_some_and(|(l, id)| l.seats.iter().any(|s| s.id == id && s.persona.is_none()))
+    }
+    /// The player was told so ([`Self::host_could_not_check_me`]): once a session.
+    pub fn told_not_checked(&mut self) {
+        self.approved = false;
+    }
+    /// This player's approval ran out or they signed out during a nearby game,
+    /// which goes on. A host stops showing a persona; a joiner's host sees to
+    /// it for them. Idempotent.
+    pub fn approval_ended(&mut self) {
+        self.approved = false;
+        if let Some((_, id)) = self.net.as_mut().filter(|(_, id)| id.attestation().is_some_and(|a| !a.is_empty())) {
+            // Fray has no public way to take an attestation off an identity; an
+            // empty one verifies for nobody.
+            *id = id.clone().with_attestation(String::new());
+            if let Some(h) = self.host.as_mut() {
+                h.set_host_identity(None, None);
+            }
+        }
+    }
     /// The host's verified My Signet persona (`npub1...`): from the link for
-    /// code/Nearby joins, after Accept for Bluetooth. `None` while unverified.
+    /// code/Nearby joins, after Accept for Bluetooth. `None` while unverified,
+    /// and for a nearby host who is not signed in.
     pub fn host_persona(&self) -> Option<&str> {
         self.me.host_persona()
     }
@@ -600,9 +688,11 @@ impl OnlineSession {
     /// player (by invite, or by room code or on the local network); the session
     /// believes only a pass naming the host key its link proved
     /// (`fray_keep::accept_pass`), and the engine saves it to My Keeps.
+    /// None from a host who is not signed in: a Keep always is.
     pub fn take_keep_passes(&mut self) -> Vec<(flock_session::KeepPass, Option<String>)> {
-        let name = self.me.host_identity().map(|h| h.name.clone());
-        self.me.take_keep_passes().into_iter().map(|p| (p, name.clone())).collect()
+        let name = self.host_name();
+        let verified = self.me.host_persona().is_some();
+        self.me.take_keep_passes().into_iter().filter(|_| verified).map(|p| (p, name.clone())).collect()
     }
     /// "<name> left" notices (shown ~4 s).
     pub fn notice(&self) -> Option<String> {
@@ -822,7 +912,7 @@ pub const KEEP_REMOVED_TEXT: &str = "You were removed from this Keep.";
 
 /// A name the host chose (a Keep may be a stranger's), as plain short text.
 pub fn plain_name(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control() && !crate::keeps::is_invisible(*c)).take(60).collect()
+    flock_session::proto::plain_text(name).chars().filter(|c| !crate::keeps::is_invisible(*c)).take(60).collect()
 }
 
 /// Strip the transport's " [Stage]" suffix from a failure text.
@@ -838,7 +928,7 @@ pub fn friendly_failure(why: &str) -> String {
 /// What the host's close reasons mean to a player.
 pub fn closed_text(why: &str) -> String {
     match why {
-        "lobby full" => "Room full. Ask the host to make space, or start your own game.".into(),
+        "lobby full" => net::GAME_FULL.into(),
         "kicked" => "The host removed you from the game.".into(),
         "left" => "You left the game.".into(),
         "not admitted" => "The host couldn't let you in.".into(),

@@ -412,7 +412,7 @@ impl Screen for RunScreen {
             Transition::None
         } else if self.back_armed > 0.0 {
             self.bank_abandoned(ctx);
-            Transition::Pop
+            super::online_flow::leave_by_choice(ctx)
         } else {
             self.back_armed = 2.5;
             ctx.say("Press Back again to leave the game");
@@ -509,6 +509,12 @@ impl Screen for RunScreen {
         }
         let frame = self.input.frame();
         self.driver.update(self.clock_ms as u64, frame);
+        if self.kind == RunKind::Online {
+            if let Some(out) = super::online_flow::leave_if_ended(ctx) {
+                self.bank_abandoned(ctx);
+                return out;
+            }
+        }
 
         // ---- present
         let aspect = self.size.x / self.size.y.max(1.0);

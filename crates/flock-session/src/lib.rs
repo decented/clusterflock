@@ -47,6 +47,8 @@ pub mod view;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "native"))]
+mod guest_tests;
+#[cfg(all(test, feature = "native"))]
 mod keep_tests;
 
 pub use client::{ClientPhase, ClientSession, ClientStats};

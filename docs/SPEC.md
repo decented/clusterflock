@@ -15,7 +15,7 @@ the decisions taken for the Android build. Numbers are tunables (`Tuning`), not 
 | Authority | The phone hosting the room is the authority (Fray host). No dedicated server needed. Solo runs the same sim locally with no network code at all. |
 | Host loss | No host migration in v1. Host leaving ends the round cleanly for everyone with "Host left" and offers Solo / back to lobby list. Known gap. |
 | Transports | Online (room code over Nostr rendezvous + QUIC), Nearby (LAN), Bluetooth (Twang's BLE bridge as a Fray virtual link). Same lobby for all. |
-| Identity | My Signet sign-in is mandatory for any multiplayer entry (host, join, nearby, bluetooth). Solo and Flock Practice need no account and no network. |
+| Identity | My Signet sign-in and approval are needed for online play only: hosting with a room code, joining by code or link, Keeps. Solo and Flock Practice need no account and no network. Bluetooth and same Wi-Fi play, hosting and joining, need no account and no internet: a player without a valid approval is a guest, shown by the name they typed as "not signed in". On the same Wi-Fi anyone can join a room, with no Accept step; over Bluetooth the host accepts each joiner. |
 | Updater | In-app updater pinned to the project's release key (see `README.md`, Releases). |
 | Prediction | Own runner predicted with `flock_core::predict_runner` and replay of unacked inputs (Stampede pattern); others interpolated with adaptive delay; contacts, damage and coins are host-only. Plus immediate cosmetic anticipation of the local command. |
 | Bots | Core ships runner bots and ghost bots. Used for: Flock Practice (you + up to 5 bots, offline), host-added bots in a lobby, and the debug congestion tests. Solo has none. |
@@ -372,11 +372,50 @@ host-side admission gate and the client's invite join, below).
 - Results: `ResultsView` rows from `World::standings()` + names/colours; rematch via
   Stampede's `RematchReady`, `round + 1` rotates the grid.
 - Transports: QUIC online (room code), Nearby LAN, and **Bluetooth** as a Fray virtual
-  link (Twang's `HostLink` two-door merge). For a BLE (`PathKind::Virtual`) host, the client
-  skips the pre-join host attestation check and verifies the host's persona from its lobby
-  seat after acceptance; BLE joiners need the host's **Accept** (lobby prompt naming the
-  verified persona). Signet persona attestation is required from every joiner on every
-  path. This admission code gets an independent review.
+  link (Twang's `HostLink` two-door merge). A joiner that dialled over Bluetooth cannot
+  check the host's attestation before joining and verifies it after acceptance; BLE joiners
+  need the host's **Accept** (lobby prompt naming the verified persona, or the typed name
+  and "Not signed in"). This admission code gets an independent review.
+- Admission. A joiner needs a valid persona attestation unless all of this holds: the host
+  opted in (`QuicHost::set_nearby_guests` and `HostConfig::nearby_guests`, off by default,
+  set only for a room a phone hosts, never stored), it has no admission gate, and the joiner
+  is close by. Close by means Fray reported `Admission::Lan` (the room's LAN token proved
+  from a local address) or the host handle itself is the Bluetooth door. The path a joiner
+  reports is its claim and decides nothing; a room code or an invite always needs the
+  attestation, on the same Wi-Fi too. An attestation that does not verify is dropped: not
+  stored, forwarded or shown. A refused joiner is disconnected, not banned. One who sent an
+  attestation is told to check the date and time on both phones, not to sign in.
+- Links that say nothing. A linked peer that sends no `Hello` within 10 s is dropped, without
+  a ban (`HELLO_MS`; someone waiting for Accept has said it and keeps their own 60 s). Each
+  door takes 15 links beside the host (`MAX_LINKS`), more than the seats and the Accept queue
+  need, and when only two places are left it drops silent peers at once, the oldest first. An
+  approval counts for nothing here, because anyone can sign one for themselves. Players who
+  are seated or waiting for Accept are never dropped for room. A new joiner is therefore safe
+  until as many newer links have come as the door has places for silent ones: at five new links
+  a second, 2.6 s at an empty door and less as players take places. Known limit: a flood of
+  connections still costs the host one handshake each, which is accepted on a local network.
+- A full room. The authority alone decides who is seated. The doors stay open in the lobby
+  when all six places are taken, so a joiner by Wi-Fi, code or Bluetooth is told "That game is
+  full." (`Closed("lobby full")`). They close when the match starts. A joiner then reads that it
+  has already started, that no game answered the code, or, from a Nearby listing older than the
+  start, that the host didn't let them in. The Nearby beacon counts links at the Wi-Fi door, silent ones too and Bluetooth
+  players not at all, so the Nearby list shows the count capped at six and never says "full".
+- A joiner accepts a host with no valid attestation only where this phone dialled the LAN
+  door or Bluetooth itself. A join by code or invite refuses one, whatever path it took,
+  and also leaves a host that, once this player is seated, lists the seat with no persona or
+  another one, or does not list it (checked on every list and at each start).
+  Nearby, a signed-in player seated as a guest is told so once. No Keep is saved from a
+  host who is not signed in.
+- Names are chosen, not checked: ticks, badge-like symbols, private-use characters, variation
+  selectors and invisible characters are taken out by the host and again by each client.
+- An approval that runs out mid-game: an online player is dropped and an online game is
+  left; a nearby player, or a nearby-only room, carries on as a guest. No host migration and
+  no arming here, so nothing else depends on everyone being verified.
+- A nearby-only room (`OnlineSession::host_nearby`) and every nearby join use
+  `NetConfig::lan_only`: no relay, no STUN, no room code to show.
+- No `PROTO_VERSION` bump: a guest is a seat with `persona: None`, which the message always
+  allowed, and a Bluetooth host who is not signed in sends an empty `HostAttestation`. An
+  older joiner fails that check and leaves with its usual message.
 - Keep `flock-headless` (`--smoke` loopback/localhost N-client check, `--lan` bounded LAN
   host with bots) for device testing from the laptop, and `--join-invite LINK` (a client
   that joins a Keep's room by its invite link with synthetic identities and plays a round
@@ -430,7 +469,8 @@ Screens (portrait, Stampede shell style, Twang-quality polish):
 
 - **Splash** → **Home**: big title art, the Nostrich idling, buttons: *Play solo* (straight
   into a run), *Flock practice* (you + 1–5 bots, offline, the multiplayer rules incl. ghost
-  mode), *Play with friends* (Signet gate first), *Settings*. Shows local best.
+  mode), *Play with friends* (the menu and nearby play need no sign-in; the online ways ask for
+  My Signet), *Settings*. Shows local best.
 - **Run screen** (all modes): `RunDriver`, presenter (World → FrameScene with `Flop` per
   runner), runner HUD (feathers, coins, distance or time left, living count in multi,
   protection ring), swipe input (one gesture = one command; 8-way with angle/distance

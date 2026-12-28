@@ -112,21 +112,30 @@ crate::online::leave()                       // leave + empty the slot (idempote
 
 The engine already calls `online::pump_auto()` / `online::end_frame()` every
 frame and from the background tick, `online::set_away(..)` on
-background/foreground, and leaves the room (with a toast) if My Signet
-approval ends. A screen that shows a session should drive it itself with
+background/foreground. If My Signet approval ends it leaves an online game
+(`s.needs_approval()`, with a toast) and lets a nearby one go on without a
+persona (`s.approval_ended()`). A screen that shows a session should drive it itself with
 `s.pump(input)` (or `s.driver().update(..)`) each frame; `pump_auto` then
 does nothing that frame.
 
-### Opening a session (each needs My Signet approval)
+### Opening a session
 
-All return `Result<OnlineSession, String>` (`Err` = friendly text: not
-signed in / not approved). Gate the screens with `account::gate` as today;
-these calls re-check the persisted approval anyway and open no socket
-without it.
+All return `Result<OnlineSession, String>` (`Err` = friendly text).
+
+Online: these need My Signet approval. Gate the screens with `account::gate`;
+the calls re-check the persisted approval anyway and open no socket without it.
 
 ```rust
 OnlineSession::host(data_dir, name, colour)            // room code online + Nearby beacon at once
 OnlineSession::join_code(data_dir, code, name, colour) // "Join with code"
+OnlineSession::join_invite(data_dir, host_key, secret, name, colour) // a Keep
+```
+
+Nearby: these need nothing. A player without a valid approval sends no
+attestation and is a guest; one with it sends it. No relay, no STUN.
+
+```rust
+OnlineSession::host_nearby(data_dir, name, colour)     // Nearby beacon only: no code (s.nearby_only()); Bluetooth with start_bluetooth
 online::browse_nearby(data_dir) -> LanBrowser          // Nearby list: browser.poll() -> Vec<LanRoom {name, code, player_count, max_players, addr, ..}>
 OnlineSession::join_nearby(data_dir, &room, name, colour)
 OnlineSession::join_bluetooth(data_dir, &seen, name, colour)  // a BleSeen from online::ble_seen()
@@ -167,11 +176,28 @@ s.decline(peer) -> bool
 
 **Accept prompt**: name the joiner by its verified persona (`persona`,
 `npub1...`; show it shortened) with the typed `name` beside it. Unanswered
-joiners are turned away after 60 s. Bluetooth joiners see
+joiners are turned away after 60 s (a peer that never says `Hello` is dropped
+after 10 s and is never listed here). Bluetooth joiners see
 `ClientPhase::Waiting` ("Waiting for the host to accept") until then; after
 Accept the joiner verifies the host's persona before showing the lobby
-(`s.host_persona()`; failure = `Failed("Couldn't confirm the host's My Signet
-approval.")`). Every path requires a verified persona from every joiner.
+(`s.host_persona()`; `None` in the lobby = a host who is not signed in).
+
+**Guests.** `persona: None` on a person's seat or pending joiner means not
+signed in: show the typed name and "not signed in", with no tick and no alarm
+colour. An attestation that did not verify looks the same, because the
+transport drops it. Rooms the app hosts let guests in over the LAN and
+Bluetooth doors (`QuicHost::set_nearby_guests(true)` and
+`HostConfig { nearby_guests: true, .. }`); both are off by default, and a Keep,
+`flock-headless` and any host with an admission gate leave them off. There is no
+Accept step on the LAN door: anyone on the same Wi-Fi can join. By code or
+invite every joiner needs a valid approval, and so does the host; a host that
+turns a guest away gives `Failed(net::GUEST_REFUSED)`, or
+`Failed(net::APPROVAL_REFUSED)` to a joiner who did send an approval, and a host
+that does not list an online joiner's seat with their own persona is left with
+`Failed(client::SEAT_UNVERIFIED)` (`ClientTransport::accepts_own_seat`: a
+transport that wraps another must pass it on). Nearby, `s.host_could_not_check_me()` says a signed-in player was seated
+as a guest. Show a name from outside the lobby (a room, a Keep) through
+`online::plain_name`; seat and match names arrive cleaned.
 
 Desktop: `gameflock --fake-ble` uses an in-memory radio shared by all
 engines in the process.
@@ -188,7 +214,7 @@ s.code() / s.code_ready()          // show + share the code only when code_ready
 s.room_ready(); s.status() -> &RoomStatus { ready, failure, relays: (up, configured), lan }
 online::join_link(code)            // "gameflock://join#CODE" for Share
 online::spaced_code(code)          // "KWT QPM"
-s.host_persona() -> Option<&str>   // the host's verified npub (Bluetooth: after Accept)
+s.host_persona() -> Option<&str>   // the host's verified npub (Bluetooth: after Accept); None: a nearby host not signed in
 s.rtt_ms(); online::quality(rtt) -> 0 good | 1 ok | 2 poor
 s.notice() -> Option<String>       // "<name> left" (4 s)
 s.results() -> Option<&ResultsView>

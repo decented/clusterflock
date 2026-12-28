@@ -1,13 +1,16 @@
 //! Bluetooth games, both ends. *Join a game* scans for hosts in range and
 //! lists them ("Bluetooth game", the host's colour, room 1A2B); *Host a game*
 //! opens a room with the Bluetooth door open, and its lobby asks you to Accept
-//! each joiner by their verified My Signet persona. The radio's state walks
+//! each joiner: by their verified My Signet persona, or as "not signed in" with
+//! the name they typed. Neither end needs a sign-in; a host who may play online
+//! gets an online room too, anyone else a nearby-only one. The radio's state walks
 //! the player through permission and switching Bluetooth on; the whole screen
 //! is hidden from the menu when the device has no Bluetooth games (Android
 //! below 10).
 
 use super::join::JoinScreen;
 use super::lobby::LobbyScreen;
+use super::name_pad::NamePad;
 use super::online_common::{self, Door};
 use super::online_flow;
 use super::{common, Ctx, Screen, Transition};
@@ -41,6 +44,9 @@ pub struct BluetoothScreen {
     scan_age: f32,
     scroll: f32,
     staged: Option<Staged>,
+    /// Screenshots: as a player who is not signed in sees it.
+    force_guest: bool,
+    pad: Option<NamePad>,
 }
 
 impl Default for BluetoothScreen {
@@ -51,7 +57,7 @@ impl Default for BluetoothScreen {
 
 impl BluetoothScreen {
     pub fn new() -> BluetoothScreen {
-        BluetoothScreen { t: 0.0, tab: Tab::Join, state: BleState::Unsupported, seen: Vec::new(), scanning: false, scan_error: None, scan_age: 0.0, scroll: 0.0, staged: None }
+        BluetoothScreen { t: 0.0, tab: Tab::Join, state: BleState::Unsupported, seen: Vec::new(), scanning: false, scan_error: None, scan_age: 0.0, scroll: 0.0, staged: None, force_guest: false, pad: None }
     }
 
     /// Scanning with three hosts in range (screenshots).
@@ -72,6 +78,22 @@ impl BluetoothScreen {
     /// The Host tab, Bluetooth ready (screenshots).
     pub fn host_sample() -> BluetoothScreen {
         BluetoothScreen { tab: Tab::Host, staged: Some(Staged { state: BleState::Ready, seen: Vec::new() }), ..BluetoothScreen::new() }
+    }
+
+    /// The Host tab, for real (tests).
+    #[cfg(test)]
+    pub fn host_tab() -> BluetoothScreen {
+        BluetoothScreen { tab: Tab::Host, ..BluetoothScreen::new() }
+    }
+
+    /// [`Self::scan_sample`] for a player who is not signed in (screenshots).
+    pub fn guest_scan_sample() -> BluetoothScreen {
+        BluetoothScreen { force_guest: true, ..BluetoothScreen::scan_sample() }
+    }
+
+    /// [`Self::host_sample`] for a player who is not signed in (screenshots).
+    pub fn guest_host_sample() -> BluetoothScreen {
+        BluetoothScreen { force_guest: true, ..BluetoothScreen::host_sample() }
     }
 
     fn stop_scan(&mut self) {
@@ -147,6 +169,9 @@ impl Screen for BluetoothScreen {
 
     fn back(&mut self, ctx: &mut Ctx) -> Transition {
         feedback::back(ctx);
+        if self.pad.take().is_some() {
+            return Transition::None;
+        }
         self.stop_scan();
         Transition::Pop
     }
@@ -164,13 +189,24 @@ impl Screen for BluetoothScreen {
         let (mut leave, mut permission, mut enable, mut settings, mut retry_scan, mut host) = (false, false, false, false, false, false);
         let mut pick: Option<usize> = None;
         let mut new_tab = None;
+        let guest = self.force_guest || super::account::is_guest(ctx);
+        let name = ctx.profile.play_name().to_string();
+        let mut rename = false;
+        let mut pad = self.pad.take();
+        let pad_open = pad.is_some();
         common::page(ctx.viewport.screen, tm, ui, 0.6, |ui, _| {
             let hd = widgets::header(ui, safe, "Bluetooth games", widgets::enter(t, 0));
             if hd.back.clicked() {
                 leave = true;
             }
-            let body = hd.body;
+            let mut body = hd.body;
             let p = ui.painter().clone();
+            // ── the name others see (a player who is not signed in) ──
+            if guest && state == BleState::Ready {
+                let r = Rect::from_min_max(pos2(body.left(), body.bottom() - 48.0), body.max);
+                rename = online_common::name_row(ui, r, "bt-name", &name);
+                body.max.y = r.top() - S2;
+            }
             // ── tabs ──
             let seg = Rect::from_min_size(body.min, vec2(body.width(), 44.0));
             let segs = [Seg::new("Join a game"), Seg::new("Host a game")];
@@ -184,7 +220,7 @@ impl Screen for BluetoothScreen {
                 let card = Rect::from_min_size(area.min, vec2(area.width(), 232.0));
                 widgets::panel(&p, card, 22.0);
                 let (title, text, action) = match state {
-                    BleState::Unsupported => ("No Bluetooth games here", "This phone can't play over Bluetooth. Nearby and Join with code still work.", None),
+                    BleState::Unsupported => ("No Bluetooth games here", "This phone can't play over Bluetooth. Nearby, on the same Wi-Fi, still works.", None),
                     BleState::Off => ("Bluetooth is off", "Switch Bluetooth on to find games or host one without Wi-Fi.", Some(("Switch on", "bt-enable"))),
                     BleState::NeedsPermission => ("Turn on Bluetooth play", "Cluster Flock needs permission to find and talk to phones nearby. It never uses your location.", Some(("Allow", "bt-allow"))),
                     BleState::PermissionDenied => ("Bluetooth is blocked", "Allow \"Nearby devices\" for Cluster Flock in the phone's settings, then come back.", Some(("Open settings", "bt-settings"))),
@@ -211,7 +247,9 @@ impl Screen for BluetoothScreen {
                 Tab::Join => {
                     let note_h = 36.0;
                     let list = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - note_h));
-                    p.text(pos2(area.center().x, area.bottom() - note_h / 2.0), Align2::CENTER_CENTER, "Stay close to the host. If a game shows under Nearby too, use that one.", theme::ui_medium(11.5), theme::TEXT_DIM);
+                    let note = "Stay close to the host. If a game shows under Nearby too, use that one.";
+                    let size = art::fit_size(&p, note, theme::ui_medium, 11.5, area.width());
+                    p.text(pos2(area.center().x, area.bottom() - note_h / 2.0), Align2::CENTER_CENTER, note, theme::ui_medium(size), theme::TEXT);
                     if seen.is_empty() {
                         let card = Rect::from_min_size(list.min + vec2(0.0, 6.0), vec2(list.width(), 168.0));
                         widgets::panel(&p, card, 22.0);
@@ -224,8 +262,8 @@ impl Screen for BluetoothScreen {
                         let tx = card.left() + 112.0;
                         let (head, sub) = match &scan_error {
                             Some(e) => ("Can't scan right now", e.as_str()),
-                            None if scan_age > 8.0 => ("No games in range yet", "Ask your friend to open Host a game \u{2192} Bluetooth, and stand close to them."),
-                            None => ("Looking for games\u{2026}", "Ask your friend to open Host a game \u{2192} Bluetooth."),
+                            None if scan_age > 8.0 => ("No games in range yet", "Ask your friend to open Bluetooth \u{2192} Host a game, and stand close to them."),
+                            None => ("Looking for games\u{2026}", "Ask your friend to open Bluetooth \u{2192} Host a game."),
                         };
                         let size = art::fit_size(&p, head, theme::title, 21.0, card.right() - tx - 14.0);
                         p.text(pos2(tx, card.top() + 48.0), Align2::LEFT_CENTER, head, theme::title(size), theme::TEXT);
@@ -275,12 +313,17 @@ impl Screen for BluetoothScreen {
                     }
                 }
                 Tab::Host => {
-                    let card = Rect::from_min_size(area.min, vec2(area.width(), 250.0));
+                    let card = Rect::from_min_size(area.min, vec2(area.width(), 288.0));
                     widgets::panel(&p, card, 22.0);
                     online_common::bluetooth_glyph(&p, pos2(card.left() + 44.0, card.top() + 46.0), 40.0, theme::SAND);
                     p.text(pos2(card.left() + 84.0, card.top() + 46.0), Align2::LEFT_CENTER, "Host over Bluetooth", theme::title(22.0), theme::TEXT);
+                    let text = if guest {
+                        "Open a room that phones nearby can join without Wi-Fi. Friends find it under Bluetooth, and under Nearby on the same Wi-Fi.\n\nYou let each Bluetooth player in before they join. Anyone on the same Wi-Fi can join without asking."
+                    } else {
+                        "Open a room that phones nearby can join without Wi-Fi. Friends find it under Bluetooth, and under Nearby on the same Wi-Fi; you also get the room code for everyone else.\n\nYou let each Bluetooth player in before they join. Anyone on the same Wi-Fi can join without asking."
+                    };
                     let g = p.layout(
-                        "Open a room that phones nearby can join without Wi-Fi. Friends nearby find it under Bluetooth games; you also get the room code for everyone else.\n\nYou approve each player by their My Signet persona before they join.".to_string(),
+                        text.to_string(),
                         theme::ui_medium(13.5),
                         theme::TEXT_DIM,
                         card.width() - 40.0,
@@ -292,8 +335,17 @@ impl Screen for BluetoothScreen {
                     }
                 }
             }
+            online_common::run_name_pad(&mut pad, ctx, ui);
         });
         self.scroll = scroll;
+        self.pad = pad;
+        if pad_open {
+            return Transition::None;
+        }
+        if rename {
+            feedback::tap(ctx);
+            self.pad = Some(NamePad::new(&ctx.profile.name));
+        }
         if leave {
             return self.back(ctx);
         }
@@ -327,9 +379,6 @@ impl Screen for BluetoothScreen {
             if sample {
                 ctx.say("This is a preview.");
             } else if let Some(s) = seen.get(i) {
-                if let Some(gate) = super::account::gate(ctx) {
-                    return gate;
-                }
                 let label = format!("Bluetooth game \u{b7} room {}", s.advert.room_label());
                 match online_flow::open_bluetooth(ctx, s) {
                     Ok(()) => {
@@ -351,10 +400,7 @@ impl Screen for BluetoothScreen {
             if sample {
                 ctx.say("This is a preview.");
             } else {
-                if let Some(gate) = super::account::gate(ctx) {
-                    return gate;
-                }
-                match online_flow::open_host(ctx) {
+                match if guest { online_flow::open_host_nearby(ctx) } else { online_flow::open_host(ctx) } {
                     Ok(()) => {
                         self.stop_scan();
                         let colour = ctx.profile.preferred_colour();

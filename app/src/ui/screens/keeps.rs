@@ -122,7 +122,7 @@ impl KeepsScreen {
             }
             KeepsAction::Forget(host_key) => {
                 self.confirm = None;
-                let name = self.keeps().iter().find(|k| k.host_key.eq_ignore_ascii_case(&host_key)).map(|k| k.name.clone());
+                let name = self.keeps().iter().find(|k| k.host_key.eq_ignore_ascii_case(&host_key)).map(|k| crate::online::plain_name(&k.name));
                 if self.sample {
                     if let Some(l) = self.list.as_mut() {
                         keeps::forget(l, &host_key);
@@ -141,6 +141,10 @@ impl KeepsScreen {
 }
 
 impl Screen for KeepsScreen {
+    fn needs_online(&self) -> bool {
+        !self.sample
+    }
+
     fn name(&self) -> &'static str {
         "keeps"
     }
@@ -215,8 +219,9 @@ impl Screen for KeepsScreen {
                     let bw = (row.width() - 20.0 - S3) / 2.0;
                     let (left, right) = (Rect::from_min_size(pos2(row.left() + 10.0, by), vec2(bw, BTN_H)), Rect::from_min_size(pos2(row.left() + 10.0 + bw + S3, by), vec2(bw, BTN_H)));
                     let name_w = row.width() - 32.0;
-                    let size = art::fit_size(&p, &keep.name, theme::title, 20.0, name_w);
-                    p.text(row.left_top() + vec2(16.0, 20.0), Align2::LEFT_CENTER, &keep.name, theme::title(size), theme::TEXT);
+                    let name = crate::online::plain_name(&keep.name);
+                    let size = art::fit_size(&p, &name, theme::title, 20.0, name_w);
+                    p.text(row.left_top() + vec2(16.0, 20.0), Align2::LEFT_CENTER, name, theme::title(size), theme::TEXT);
                     if asking {
                         let g = p.layout(FORGET_ASK.to_string(), theme::ui_medium(11.5), Color32::from_rgb(0xFF, 0xB0, 0x8A), name_w);
                         p.galley(row.left_top() + vec2(16.0, 36.0), g, Color32::from_rgb(0xFF, 0xB0, 0x8A));
